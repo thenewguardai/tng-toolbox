@@ -358,6 +358,65 @@ class TestFormatSession(unittest.TestCase):
         self.assertNotIn("You are helpful", result)
         self.assertIn("Hello", result)
 
+    def test_nested_message_envelope(self):
+        """Claude Code JSONL wraps messages in an outer envelope."""
+        lines = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2026-03-29T17:00:00Z",
+                    "message": {"role": "user", "content": "Fix the auth bug"},
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-03-29T17:00:05Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "Looking into it"},
+                            {
+                                "type": "tool_use",
+                                "name": "Read",
+                                "input": {"file_path": "/src/auth.ts"},
+                            },
+                        ],
+                    },
+                }
+            ),
+        ]
+        result = format_session(lines, since=0, max_bytes=20480)
+        self.assertIn("👤 Fix the auth bug", result)
+        self.assertIn("🤖 Looking into it", result)
+        self.assertIn("[Read /src/auth.ts]", result)
+
+    def test_nested_envelope_timestamp_filtering(self):
+        """Timestamp from outer envelope should be used for filtering."""
+        lines = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2026-03-29T17:00:00Z",
+                    "message": {"role": "user", "content": "Old message"},
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2026-03-29T18:00:00Z",
+                    "message": {"role": "user", "content": "New message"},
+                }
+            ),
+        ]
+        # Filter since 17:30 UTC
+        from datetime import datetime, timezone
+
+        cutoff = datetime(2026, 3, 29, 17, 30, tzinfo=timezone.utc).timestamp()
+        result = format_session(lines, since=cutoff, max_bytes=20480)
+        self.assertNotIn("Old message", result)
+        self.assertIn("New message", result)
+
 
 if __name__ == "__main__":
     unittest.main()

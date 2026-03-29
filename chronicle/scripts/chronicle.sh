@@ -60,7 +60,7 @@ fi
 
 if [ -z "$SESSION_FILE" ] && [ -n "$CWD" ]; then
   # Derive project slug from cwd (Claude Code uses path-with-dashes as dir names)
-  PROJECT_SLUG=$(echo "$CWD" | sed 's|^/||; s|/|-|g')
+  PROJECT_SLUG=$(echo "$CWD" | sed 's|/|-|g')
   PROJECT_DIR="$CLAUDE_DIR/$PROJECT_SLUG"
 
   if [ -d "$PROJECT_DIR" ]; then

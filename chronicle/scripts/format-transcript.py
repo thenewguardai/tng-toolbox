@@ -100,6 +100,15 @@ def format_session(lines, since, max_bytes):
         except json.JSONDecodeError:
             continue
 
+        # Claude Code JSONL wraps messages in an outer envelope with metadata.
+        # Unwrap: pull role/content from the inner message, keep outer timestamp.
+        if "message" in msg and isinstance(msg["message"], dict):
+            inner = msg["message"]
+            if "content" in inner:
+                msg["content"] = inner["content"]
+            if "role" in inner:
+                msg["role"] = inner["role"]
+
         # Timestamp filter
         ts = parse_timestamp(msg)
         if since > 0 and ts > 0 and ts < since:
