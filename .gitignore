@@ -1,0 +1,24 @@
+# Claude Code local state
+.claude/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Node (if any plugins use npm)
+node_modules/
+
+# Test artifacts
+*.log

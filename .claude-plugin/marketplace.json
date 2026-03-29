@@ -1,0 +1,16 @@
+{
+  "name": "tng-toolbox",
+  "description": "Git provenance, workflow automation, and developer tools from The New Guard",
+  "author": {
+    "name": "The New Guard AI",
+    "url": "https://thenewguard.ai"
+  },
+  "plugins": [
+    {
+      "name": "chronicle",
+      "description": "Attach AI conversation transcripts to git commits as git notes — automatic provenance for every commit Claude Code makes",
+      "source": "./chronicle",
+      "strict": true
+    }
+  ]
+}
