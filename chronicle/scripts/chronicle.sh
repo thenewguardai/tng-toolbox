@@ -12,7 +12,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# ── Config (override via env or .chroniclerc file) ──────────────
+# ── Config (override via env or .chronicle/config file) ─────────
 CHRONICLE_FULL="${CHRONICLE_FULL:-false}"
 CHRONICLE_MAX_SUMMARY_KB="${CHRONICLE_MAX_SUMMARY_KB:-20}"
 CHRONICLE_NOTES_REF="${CHRONICLE_NOTES_REF:-refs/notes/commits}"
@@ -32,7 +32,11 @@ if ! echo "$COMMAND" | grep -qE '^\s*git\s+commit'; then
 fi
 
 # ── Gate: check if enabled ──────────────────────────────────────
-if [ -n "$CWD" ] && [ -f "$CWD/.chroniclerc" ]; then
+if [ -n "$CWD" ] && [ -f "$CWD/.chronicle/config" ]; then
+  # shellcheck source=/dev/null
+  source "$CWD/.chronicle/config"
+elif [ -n "$CWD" ] && [ -f "$CWD/.chroniclerc" ]; then
+  # Legacy location — still supported
   # shellcheck source=/dev/null
   source "$CWD/.chroniclerc"
 fi

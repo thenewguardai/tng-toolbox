@@ -43,7 +43,7 @@ Then notes travel with `git push` and `git pull` automatically.
 
 ## Configuration
 
-Create a `.chroniclerc` file in the repo root to override defaults:
+Create a `.chronicle/config` file in the repo root to override defaults:
 
 ```ini
 # Output mode: notes, log, or both (default: notes)
@@ -112,7 +112,7 @@ Chronicle retries once after a short delay, but very fast commits might race.
 **Note too large:** Increase `CHRONICLE_MAX_SUMMARY_KB` or enable
 `CHRONICLE_FULL=true` and use the full ref for deep inspection.
 
-**Wrong mode:** Check your `.chroniclerc` file for `CHRONICLE_MODE`. Valid values
+**Wrong mode:** Check your `.chronicle/config` file for `CHRONICLE_MODE`. Valid values
 are `notes`, `log`, or `both`. Invalid values are reported to stderr.
 
 ## Security & Redaction

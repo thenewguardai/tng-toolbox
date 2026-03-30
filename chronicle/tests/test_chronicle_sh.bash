@@ -120,7 +120,8 @@ test_gate_disabled() {
   FAKE_CLAUDE_DIR=$(mktemp -d)
   trap cleanup EXIT
 
-  echo "CHRONICLE_ENABLED=false" > "$TEST_REPO/.chroniclerc"
+  mkdir -p "$TEST_REPO/.chronicle"
+  echo "CHRONICLE_ENABLED=false" > "$TEST_REPO/.chronicle/config"
 
   # Make a real commit so HEAD exists
   echo "x" > "$TEST_REPO/file.txt"
@@ -150,7 +151,8 @@ test_gate_invalid_mode() {
   FAKE_CLAUDE_DIR=$(mktemp -d)
   trap cleanup EXIT
 
-  echo "CHRONICLE_MODE=invalid" > "$TEST_REPO/.chroniclerc"
+  mkdir -p "$TEST_REPO/.chronicle"
+  echo "CHRONICLE_MODE=invalid" > "$TEST_REPO/.chronicle/config"
 
   echo "x" > "$TEST_REPO/file.txt"
   git -C "$TEST_REPO" add file.txt
@@ -215,10 +217,11 @@ test_log_mode() {
   FAKE_CLAUDE_DIR=$(mktemp -d)
   trap cleanup EXIT
 
-  echo "CHRONICLE_MODE=log" > "$TEST_REPO/.chroniclerc"
+  mkdir -p "$TEST_REPO/.chronicle"
+  echo "CHRONICLE_MODE=log" > "$TEST_REPO/.chronicle/config"
 
   echo "initial" > "$TEST_REPO/file.txt"
-  git -C "$TEST_REPO" add .chroniclerc file.txt
+  git -C "$TEST_REPO" add .chronicle file.txt
   git -C "$TEST_REPO" commit -q -m "initial commit"
 
   local session_id="sess5678"
@@ -264,10 +267,11 @@ test_both_mode() {
   FAKE_CLAUDE_DIR=$(mktemp -d)
   trap cleanup EXIT
 
-  echo "CHRONICLE_MODE=both" > "$TEST_REPO/.chroniclerc"
+  mkdir -p "$TEST_REPO/.chronicle"
+  echo "CHRONICLE_MODE=both" > "$TEST_REPO/.chronicle/config"
 
   echo "initial" > "$TEST_REPO/file.txt"
-  git -C "$TEST_REPO" add .chroniclerc file.txt
+  git -C "$TEST_REPO" add .chronicle file.txt
   git -C "$TEST_REPO" commit -q -m "initial commit"
 
   local session_id="sess9999"
@@ -329,10 +333,11 @@ test_session_log_reuse() {
   FAKE_CLAUDE_DIR=$(mktemp -d)
   trap cleanup EXIT
 
-  echo "CHRONICLE_MODE=log" > "$TEST_REPO/.chroniclerc"
+  mkdir -p "$TEST_REPO/.chronicle"
+  echo "CHRONICLE_MODE=log" > "$TEST_REPO/.chronicle/config"
 
   echo "initial" > "$TEST_REPO/file.txt"
-  git -C "$TEST_REPO" add .chroniclerc file.txt
+  git -C "$TEST_REPO" add .chronicle file.txt
   git -C "$TEST_REPO" commit -q -m "initial commit"
 
   local session_id="sessAAAA"
@@ -382,10 +387,11 @@ test_log_topic_sanitization() {
   FAKE_CLAUDE_DIR=$(mktemp -d)
   trap cleanup EXIT
 
-  echo "CHRONICLE_MODE=log" > "$TEST_REPO/.chroniclerc"
+  mkdir -p "$TEST_REPO/.chronicle"
+  echo "CHRONICLE_MODE=log" > "$TEST_REPO/.chronicle/config"
 
   echo "initial" > "$TEST_REPO/file.txt"
-  git -C "$TEST_REPO" add .chroniclerc file.txt
+  git -C "$TEST_REPO" add .chronicle file.txt
   git -C "$TEST_REPO" commit -q -m "initial commit"
 
   local session_id="sessBBBB"

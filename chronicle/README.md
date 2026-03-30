@@ -135,7 +135,7 @@ For public repos, always review `git notes show` and `.chronicle/log/` before pu
 
 ## Configuration
 
-Create a `.chroniclerc` file in your repo root:
+Create a `.chronicle/config` file in your repo root:
 
 ```ini
 # Output mode: notes, log, or both (default: notes)
