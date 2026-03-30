@@ -77,23 +77,45 @@ git config --add remote.origin.fetch "+refs/notes/commits:refs/notes/commits"
 
 Now notes travel with `git push` and `git pull`.
 
-## Rolling Log File
+## Rolling Log Files
 
-Set `CHRONICLE_MODE=log` or `CHRONICLE_MODE=both` to write conversations to `.chronicle/log.md`. Each commit appends a new section:
+Set `CHRONICLE_MODE=log` or `CHRONICLE_MODE=both` to write conversations to `.chronicle/log/`. Each Claude Code session gets its own file:
+
+```
+.chronicle/log/
+├── 2026-03-29_chronicle-plugin_44638e87.md
+├── 2026-03-30_fix-auth-bug_a1b2c3d4.md
+└── 2026-03-30_add-tests_e5f6g7h8.md
+```
+
+Filenames are `YYYY-MM-DD_topic_sessionid.md` — sortable by date, scannable by topic. If a session spans multiple commits, they all append to the same file:
 
 ```markdown
+# Chronicle — session 44638e87…
+
 ## a3f21bc — feat: add JWT refresh (2026-03-26T14:32:01Z)
 
-> session: 8f2a9c01… · author: yourname
+> author: yourname
 
 👤 14:22 (+0:00)  The refresh tokens are expiring too fast...
 🤖 14:23 (+0:45)  Let me look at the auth module...
    [Read src/auth/tokens.ts] → 142 lines
 
 ---
+
+## 7c1e3d0 — fix: token replay (2026-03-26T14:50:00Z)
+
+> author: yourname
+
+👤 14:45 (+0:00)  What about replay attacks?
+🤖 14:45 (+0:12)  I'll add a token family ID...
+
+---
 ```
 
-The log file is tracked by git (not gitignored), so you can commit it as a repo asset whenever you choose. Add `.chronicle/` to your `.gitignore` if you prefer to keep it local.
+Log files are tracked by git (not gitignored), so you can commit them whenever you choose. Add `.chronicle/` to your `.gitignore` if you prefer to keep them local.
+
+Search across all sessions with `grep -r "auth bug" .chronicle/log/`.
 
 ## Security & Redaction
 

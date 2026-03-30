@@ -67,18 +67,26 @@ CHRONICLE_ENABLED=true
 
 Or set these as environment variables.
 
-## Rolling Log File
+## Rolling Log Files
 
-When `CHRONICLE_MODE` is `log` or `both`, chronicle appends each commit's
-conversation to `.chronicle/log.md`. The file is tracked by git (not
-gitignored by default), so you can commit it as a repo asset when ready:
+When `CHRONICLE_MODE` is `log` or `both`, chronicle writes per-session log
+files to `.chronicle/log/`. Each session gets its own file named
+`YYYY-MM-DD_topic_sessionid.md`. Multiple commits in one session append to
+the same file.
 
 ```bash
-git add .chronicle/log.md
-git commit -m "update conversation log"
+# List session logs
+ls .chronicle/log/
+
+# Commit logs as repo assets
+git add .chronicle/log/
+git commit -m "update conversation logs"
+
+# Search across all sessions
+grep -r "auth bug" .chronicle/log/
 ```
 
-To keep it local instead, add `.chronicle/` to your `.gitignore`.
+To keep logs local instead, add `.chronicle/` to your `.gitignore`.
 
 ## View Notes in Git Log
 

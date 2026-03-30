@@ -238,11 +238,15 @@ test_log_mode() {
   export HOME="$HOME_BAK"
 
   assert_contains "reports log success" "$output" "chronicle: logged conversation"
-  assert_file_exists "log file created" "$TEST_REPO/.chronicle/log.md"
+
+  # Find the session log file (per-session naming)
+  local log_file
+  log_file=$(find "$TEST_REPO/.chronicle/log" -name "*_sess56*.md" -type f 2>/dev/null | head -1)
+  assert_file_exists "session log file created" "$log_file"
 
   local log_content
-  log_content=$(cat "$TEST_REPO/.chronicle/log.md")
-  assert_contains "log has header" "$log_content" "# Chronicle Conversation Log"
+  log_content=$(cat "$log_file")
+  assert_contains "log has session header" "$log_content" "# Chronicle"
   assert_contains "log has commit subject" "$log_content" "feat: log test"
   assert_contains "log has conversation" "$log_content" "Fix the auth bug"
 
@@ -288,7 +292,9 @@ test_both_mode() {
   note=$(git -C "$TEST_REPO" notes --ref=refs/notes/commits show HEAD 2>/dev/null || echo "")
   assert_contains "note exists" "$note" "── chronicle ──"
 
-  assert_file_exists "log file exists" "$TEST_REPO/.chronicle/log.md"
+  local log_file
+  log_file=$(find "$TEST_REPO/.chronicle/log" -name "*_sess99*.md" -type f 2>/dev/null | head -1)
+  assert_file_exists "session log file exists" "$log_file"
 
   cleanup
 }

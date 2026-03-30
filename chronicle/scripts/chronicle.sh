@@ -146,20 +146,32 @@ ${SUMMARY}
   fi
 fi
 
-# ── Append to rolling log ───────────────────────────────────────
+# ── Append to session log file ──────────────────────────────────
 if [[ "$CHRONICLE_MODE" == "log" || "$CHRONICLE_MODE" == "both" ]]; then
-  LOG_DIR="$CWD/.chronicle"
-  LOG_FILE="$LOG_DIR/log.md"
+  LOG_DIR="$CWD/.chronicle/log"
   mkdir -p "$LOG_DIR"
 
-  if [ ! -f "$LOG_FILE" ]; then
-    printf "# Chronicle Conversation Log\n\n" > "$LOG_FILE"
+  # Filename: YYYY-MM-DD_topic_sessionid.md
+  # Topic is derived from the first commit subject in this session's log,
+  # or the current commit subject if this is the first entry.
+  DATE_PREFIX=$(echo "$TIMESTAMP" | cut -d'T' -f1)
+  TOPIC=$(echo "$COMMIT_SUBJECT" | sed 's/[^a-zA-Z0-9]/-/g; s/--*/-/g; s/^-//; s/-$//' | cut -c1-50 | tr '[:upper:]' '[:lower:]')
+  SESSION_LOG_FILE="$LOG_DIR/${DATE_PREFIX}_${TOPIC}_${SHORT_SESSION}.md"
+
+  # Check if a log file for this session already exists (topic may differ across commits)
+  EXISTING=$(find "$LOG_DIR" -maxdepth 1 -name "*_${SHORT_SESSION}.md" -type f 2>/dev/null | head -1)
+  if [ -n "$EXISTING" ]; then
+    SESSION_LOG_FILE="$EXISTING"
   fi
 
-  cat >> "$LOG_FILE" <<ENTRY
+  if [ ! -f "$SESSION_LOG_FILE" ]; then
+    printf "# Chronicle — session %s…\n\n" "$SHORT_SESSION" > "$SESSION_LOG_FILE"
+  fi
+
+  cat >> "$SESSION_LOG_FILE" <<ENTRY
 ## ${SHORT_SHA} — ${COMMIT_SUBJECT} (${TIMESTAMP})
 
-> session: ${SHORT_SESSION}… · author: ${GIT_USER}
+> author: ${GIT_USER}
 
 ${SUMMARY}
 
