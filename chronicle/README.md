@@ -53,10 +53,10 @@ That's it. Chronicle activates automatically on every `git commit` Claude Code m
 7. **Redacts detected secrets** before writing (API keys, connection strings, tokens)
 8. Depending on `CHRONICLE_MODE`:
    - **notes** (default): attaches it to the new commit via `git notes add`
-   - **log**: appends it to `.chronicle/log.md` in your repo
+   - **log**: appends it to a per-session file in `.chronicle/log/`
    - **both**: does both
 
-Notes live in `refs/notes/commits` and don't clutter your commit messages or log. The log file lives in `.chronicle/log.md` and can be committed as a repo asset.
+Notes live in `refs/notes/commits` and don't clutter your commit messages or log. Log files live in `.chronicle/log/` as per-session markdown files that can be committed as repo assets.
 
 ## Commands
 
@@ -131,7 +131,7 @@ Chronicle automatically redacts detected secrets before writing to notes or logs
 - If Claude discusses a secret in prose without using a known assignment pattern, it may pass through
 - `CHRONICLE_FULL=true` stores raw session JSONL with **no redaction** — treat it as sensitive
 
-For public repos, always review `git notes show` and `.chronicle/log.md` before pushing.
+For public repos, always review `git notes show` and `.chronicle/log/` before pushing.
 
 ## Configuration
 

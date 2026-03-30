@@ -21,7 +21,7 @@ git notes show HEAD
 
 Or check the log file (if using `CHRONICLE_MODE=log` or `both`):
 ```bash
-cat .chronicle/log.md
+ls .chronicle/log/
 ```
 
 ## Push Notes to Remote
@@ -48,7 +48,7 @@ Create a `.chroniclerc` file in the repo root to override defaults:
 ```ini
 # Output mode: notes, log, or both (default: notes)
 # - notes: attach conversations as git notes
-# - log:   append to .chronicle/log.md (committable repo asset)
+# - log:   append to per-session files in .chronicle/log/
 # - both:  do both
 CHRONICLE_MODE=notes
 

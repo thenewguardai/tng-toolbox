@@ -117,11 +117,22 @@ class TestIsSensitivePath(unittest.TestCase):
         self.assertTrue(is_sensitive_path(".pypirc"))
         self.assertTrue(is_sensitive_path(".pgpass"))
 
+    def test_additional_sensitive_files(self):
+        self.assertTrue(is_sensitive_path(".netrc"))
+        self.assertTrue(is_sensitive_path(".my.cnf"))
+        self.assertTrue(is_sensitive_path("keystore.jks"))
+        self.assertTrue(is_sensitive_path("cert.p12"))
+        self.assertTrue(is_sensitive_path("cert.pfx"))
+        self.assertTrue(is_sensitive_path("app.keystore"))
+        self.assertTrue(is_sensitive_path(".secret"))
+
     def test_normal_files(self):
         self.assertFalse(is_sensitive_path("src/auth/tokens.ts"))
         self.assertFalse(is_sensitive_path("README.md"))
         self.assertFalse(is_sensitive_path("package.json"))
         self.assertFalse(is_sensitive_path("environment.ts"))
+        self.assertFalse(is_sensitive_path("src/components/KeyboardShortcuts.tsx"))
+        self.assertFalse(is_sensitive_path("docs/secrets-management.md"))
 
 
 class TestRedactSecrets(unittest.TestCase):
@@ -665,9 +676,20 @@ class TestFormatSession(unittest.TestCase):
     def test_no_timestamps_when_missing(self):
         lines = [_msg("user", "Hello"), _msg("assistant", "Hi")]
         result = format_session(lines, since=0, max_bytes=20480)
-        # Should still work without timestamps
         self.assertIn("Hello", result)
         self.assertIn("Hi", result)
+
+    def test_full_output_format_with_emojis_and_timestamps(self):
+        """Verify the complete output format: emoji + timestamp + text."""
+        lines = [
+            _msg("user", "Fix the bug", timestamp="2026-03-29T17:00:00Z"),
+            _msg("assistant", "On it", timestamp="2026-03-29T17:00:30Z"),
+        ]
+        result = format_session(lines, since=0, max_bytes=20480)
+        # User line: emoji + wall clock + relative + text
+        self.assertRegex(result, r"👤 17:00 \(\+0:00\)\s+Fix the bug")
+        # Assistant line: emoji + wall clock + relative + text
+        self.assertRegex(result, r"🤖 17:00 \(\+0:30\)\s+On it")
 
     # ── Tool result excerpts ────────────────────────────────────
 

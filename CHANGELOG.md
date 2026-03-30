@@ -7,6 +7,7 @@ All notable changes to tng-toolbox plugins are documented here. Each plugin trac
 ### 0.2.0 — 2026-03-30
 
 **Features**
+- Per-session log files: `.chronicle/log/YYYY-MM-DD_topic_sessionid.md` instead of a single `log.md` — prevents unbounded growth, groups commits by session
 - Per-message timestamps: `HH:MM (+elapsed)` on every line
 - Trigger prompt lookback: includes the human prompt that started the work, even when it predates the commit window
 - Tool result excerpts: one-line output summaries (e.g., `[$ npm test] → Tests: 62 passed`)

@@ -98,5 +98,5 @@ Planned enhancements for future chronicle releases:
 
 - **Hardened commands (Option B):** Script-backed commands alongside the current model-interpreted versions for deterministic output
 - **Auto-activation guard:** Use a more granular flag when the plugin system supports "model-interpreted but not auto-triggered"
-- **Log rotation:** Configurable size/age limits for `.chronicle/log.md`
+- **Log cleanup:** Configurable age limits or archival for old session logs in `.chronicle/log/`
 - **Team workflows:** Documentation and tooling for shared note workflows (fetch/push patterns, CI integration)

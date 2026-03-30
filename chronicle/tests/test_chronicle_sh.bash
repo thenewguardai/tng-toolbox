@@ -323,6 +323,100 @@ test_no_session_file() {
   cleanup
 }
 
+test_session_log_reuse() {
+  echo "test: second commit in same session appends to existing log file"
+  TEST_REPO=$(setup_repo)
+  FAKE_CLAUDE_DIR=$(mktemp -d)
+  trap cleanup EXIT
+
+  echo "CHRONICLE_MODE=log" > "$TEST_REPO/.chroniclerc"
+
+  echo "initial" > "$TEST_REPO/file.txt"
+  git -C "$TEST_REPO" add .chroniclerc file.txt
+  git -C "$TEST_REPO" commit -q -m "initial commit"
+
+  local session_id="sessAAAA"
+  HOME_BAK="$HOME"
+  export HOME="$(dirname "$FAKE_CLAUDE_DIR")"
+  mkdir -p "$HOME/.claude/projects"
+  FAKE_CLAUDE_DIR="$HOME/.claude/projects"
+  make_session_file "$session_id"
+
+  # First commit
+  echo "change1" >> "$TEST_REPO/file.txt"
+  git -C "$TEST_REPO" add file.txt
+  git -C "$TEST_REPO" commit -q -m "feat: first feature"
+
+  make_hook_input "git commit -m 'feat: first feature'" "$session_id" "$TEST_REPO" \
+    | bash "$CHRONICLE_SH" 2>/dev/null
+
+  local file_count
+  file_count=$(find "$TEST_REPO/.chronicle/log" -name "*.md" -type f 2>/dev/null | wc -l)
+  assert_eq "one log file after first commit" "1" "$file_count"
+
+  # Second commit, same session, different subject
+  echo "change2" >> "$TEST_REPO/file.txt"
+  git -C "$TEST_REPO" add file.txt
+  git -C "$TEST_REPO" commit -q -m "fix: second fix"
+
+  make_hook_input "git commit -m 'fix: second fix'" "$session_id" "$TEST_REPO" \
+    | bash "$CHRONICLE_SH" 2>/dev/null
+  export HOME="$HOME_BAK"
+
+  file_count=$(find "$TEST_REPO/.chronicle/log" -name "*.md" -type f 2>/dev/null | wc -l)
+  assert_eq "still one log file after second commit" "1" "$file_count"
+
+  local log_file
+  log_file=$(find "$TEST_REPO/.chronicle/log" -name "*_sessAAAA*.md" -type f | head -1)
+  local log_content
+  log_content=$(cat "$log_file")
+  assert_contains "log has first commit" "$log_content" "feat: first feature"
+  assert_contains "log has second commit" "$log_content" "fix: second fix"
+
+  cleanup
+}
+
+test_log_topic_sanitization() {
+  echo "test: log filename sanitizes special characters in commit subject"
+  TEST_REPO=$(setup_repo)
+  FAKE_CLAUDE_DIR=$(mktemp -d)
+  trap cleanup EXIT
+
+  echo "CHRONICLE_MODE=log" > "$TEST_REPO/.chroniclerc"
+
+  echo "initial" > "$TEST_REPO/file.txt"
+  git -C "$TEST_REPO" add .chroniclerc file.txt
+  git -C "$TEST_REPO" commit -q -m "initial commit"
+
+  local session_id="sessBBBB"
+  HOME_BAK="$HOME"
+  export HOME="$(dirname "$FAKE_CLAUDE_DIR")"
+  mkdir -p "$HOME/.claude/projects"
+  FAKE_CLAUDE_DIR="$HOME/.claude/projects"
+  make_session_file "$session_id"
+
+  echo "change" >> "$TEST_REPO/file.txt"
+  git -C "$TEST_REPO" add file.txt
+  git -C "$TEST_REPO" commit -q -m "feat(auth): fix OAuth2.0 / PKCE flow!!!"
+
+  make_hook_input "git commit -m 'feat(auth): fix OAuth2.0 / PKCE flow!!!'" "$session_id" "$TEST_REPO" \
+    | bash "$CHRONICLE_SH" 2>/dev/null
+  export HOME="$HOME_BAK"
+
+  local log_file
+  log_file=$(find "$TEST_REPO/.chronicle/log" -name "*_sessBBBB*.md" -type f | head -1)
+  assert_file_exists "log file created with sanitized name" "$log_file"
+
+  # Filename should not contain special chars
+  local filename
+  filename=$(basename "$log_file")
+  assert_not_contains "no parens in filename" "$filename" "("
+  assert_not_contains "no slashes in filename" "$filename" "/"
+  assert_not_contains "no bangs in filename" "$filename" "!"
+
+  cleanup
+}
+
 # ── Run ─────────────────────────────────────────────────────────
 
 echo "=== chronicle.sh integration tests ==="
@@ -341,6 +435,10 @@ echo ""
 test_log_mode
 echo ""
 test_both_mode
+echo ""
+test_session_log_reuse
+echo ""
+test_log_topic_sanitization
 
 echo ""
 echo "=== Results: $PASS passed, $FAIL failed ==="
