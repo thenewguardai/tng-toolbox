@@ -1,7 +1,7 @@
 {
   "name": "chronicle",
   "description": "Attach AI conversation transcripts to git commits as git notes. Automatically captures the prompts, reasoning, and decisions from your Claude Code session — scoped to just the conversation since your last commit.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": {
     "name": "The New Guard AI",
     "url": "https://thenewguard.ai"

@@ -53,9 +53,9 @@ Create a `.chroniclerc` file in the repo root to override defaults:
 CHRONICLE_MODE=notes
 
 # Store raw JSONL transcript alongside the readable summary (default: false)
-# WARNING: This stores the entire session JSONL in a git note. Long sessions
-# can produce multi-MB notes that significantly increase repo size over time.
-# Use for debugging or short-lived inspection only.
+# WARNING: This stores the ENTIRE unredacted session JSONL in a git note.
+# It can be very large (multi-MB) and MAY CONTAIN SENSITIVE DATA (env vars,
+# secrets, file contents). Use for debugging or short-lived inspection only.
 CHRONICLE_FULL=false
 
 # Maximum summary size in KB (default 20)
@@ -106,3 +106,12 @@ Chronicle retries once after a short delay, but very fast commits might race.
 
 **Wrong mode:** Check your `.chroniclerc` file for `CHRONICLE_MODE`. Valid values
 are `notes`, `log`, or `both`. Invalid values are reported to stderr.
+
+## Security & Redaction
+
+Chronicle automatically redacts detected secrets (API keys, connection strings,
+tokens, sensitive file content excerpts) before writing. However:
+
+- Secrets without recognized patterns may slip through
+- `CHRONICLE_FULL=true` stores raw JSONL with **no redaction**
+- Always review notes and logs before pushing to public repos

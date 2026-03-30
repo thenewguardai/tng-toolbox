@@ -11,9 +11,53 @@ Part of chronicle (tng-toolbox).
 """
 
 import json
+import re
 import sys
 import argparse
 from datetime import datetime, timezone
+
+
+# ── Sensitive data patterns ─────────────────────────────────────
+
+# File paths that should never have their content excerpted
+SENSITIVE_PATH_PATTERNS = re.compile(
+    r"(\.env($|\.)|\.secret$|\.pem$|\.key$|\.p12$|\.pfx$|"
+    r"\.jks$|\.keystore$|id_rsa|id_ed25519|\.npmrc$|\.pypirc$|"
+    r"\.netrc$|\.pgpass$|\.my\.cnf$|"
+    r"credentials\.json$|service.account\.json$)",
+    re.IGNORECASE,
+)
+
+# Content patterns that look like secrets — applied to excerpts and command text
+SECRET_VALUE_PATTERNS = re.compile(
+    r"("
+    # API keys and tokens (common prefixes with 20+ char suffix)
+    r"(?:sk|pk|ghp|gho|ghu|ghs|ghr|glpat|xox[bpsar]|AKIA|eyJ)"
+    r"[_\-]?[A-Za-z0-9/+=]{20,}"
+    r"|"
+    # Connection strings with credentials
+    r"(?:postgres|mysql|mongodb|redis|amqp|smtp)://[^\s]*:[^\s]*@"
+    r"|"
+    # Explicit secret assignments (KEY=value pattern)
+    r"(?:PASSWORD|SECRET_KEY|SECRET|API_KEY|PRIVATE_KEY)"
+    r"\s*[=:]\s*\S+"
+    r"|"
+    # AWS access keys (exact format)
+    r"AKIA[0-9A-Z]{16}"
+    r")"
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Replace detected secret patterns with [REDACTED]."""
+    if not text:
+        return text
+    return SECRET_VALUE_PATTERNS.sub("[REDACTED]", text)
+
+
+def is_sensitive_path(path: str) -> bool:
+    """Return True if the file path likely contains secrets."""
+    return bool(SENSITIVE_PATH_PATTERNS.search(path))
 
 
 def parse_timestamp(msg: dict) -> float:
@@ -124,12 +168,15 @@ def summarize_tool(block: dict, pending_result: str = "") -> str:
 
     if tool in ("Read", "View"):
         path = inp.get("file_path") or inp.get("path") or "?"
+        if is_sensitive_path(path):
+            return "[Read %s] → [contents redacted]" % path
         return "[Read %s]%s" % (path, suffix)
     if tool == "Bash":
         cmd = inp.get("command", "?")
+        cmd = redact_secrets(cmd)
         if len(cmd) > 80:
             cmd = cmd[:77] + "..."
-        return "[$ %s]%s" % (cmd, suffix)
+        return "[$ %s]%s" % (cmd, redact_secrets(suffix))
     if tool in ("Write", "Edit", "MultiEdit"):
         path = inp.get("file_path") or "?"
         return "[%s %s]%s" % (tool, path, suffix)
@@ -255,12 +302,12 @@ def format_session(lines, since, max_bytes):
                 # Skip internal system-ish messages
                 if text.startswith("{") and '"type"' in text[:50]:
                     continue
-                output.append("👤 %s%s" % (time_prefix, text))
+                output.append("👤 %s%s" % (time_prefix, redact_secrets(text)))
 
         elif role == "assistant":
             content = msg.get("content", "")
             if isinstance(content, str) and content.strip():
-                output.append("🤖 %s%s" % (time_prefix, content.strip()))
+                output.append("🤖 %s%s" % (time_prefix, redact_secrets(content.strip())))
             elif isinstance(content, list):
                 parts = []
                 for block in content:
@@ -269,7 +316,7 @@ def format_session(lines, since, max_bytes):
                     if block.get("type") == "text":
                         text = block.get("text", "").strip()
                         if text:
-                            parts.append(text)
+                            parts.append(redact_secrets(text))
                     elif block.get("type") == "tool_use":
                         tool_id = block.get("id", "")
                         excerpt = tool_results.get(tool_id, "")

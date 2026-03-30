@@ -19,6 +19,8 @@ parse_timestamp = fmt.parse_timestamp
 format_time = fmt.format_time
 extract_text = fmt.extract_text
 is_human_prompt = fmt.is_human_prompt
+is_sensitive_path = fmt.is_sensitive_path
+redact_secrets = fmt.redact_secrets
 extract_tool_result_excerpt = fmt.extract_tool_result_excerpt
 summarize_tool = fmt.summarize_tool
 format_session = fmt.format_session
@@ -90,6 +92,77 @@ class TestFormatTime(unittest.TestCase):
         ts = datetime(2026, 3, 29, 17, 0, 0, tzinfo=timezone.utc).timestamp()
         result = format_time(ts, ts)
         self.assertEqual(result, "17:00 (+0:00)")
+
+
+# ── redaction ───────────────────────────────────────────────────
+
+
+class TestIsSensitivePath(unittest.TestCase):
+    def test_env_file(self):
+        self.assertTrue(is_sensitive_path(".env"))
+        self.assertTrue(is_sensitive_path(".env.local"))
+        self.assertTrue(is_sensitive_path("/app/.env.production"))
+
+    def test_key_files(self):
+        self.assertTrue(is_sensitive_path("server.key"))
+        self.assertTrue(is_sensitive_path("cert.pem"))
+        self.assertTrue(is_sensitive_path("/home/user/.ssh/id_rsa"))
+        self.assertTrue(is_sensitive_path("id_ed25519"))
+
+    def test_credential_files(self):
+        self.assertTrue(is_sensitive_path("credentials.json"))
+        self.assertTrue(is_sensitive_path(".credentials.json"))
+        self.assertTrue(is_sensitive_path("service.account.json"))
+        self.assertTrue(is_sensitive_path(".npmrc"))
+        self.assertTrue(is_sensitive_path(".pypirc"))
+        self.assertTrue(is_sensitive_path(".pgpass"))
+
+    def test_normal_files(self):
+        self.assertFalse(is_sensitive_path("src/auth/tokens.ts"))
+        self.assertFalse(is_sensitive_path("README.md"))
+        self.assertFalse(is_sensitive_path("package.json"))
+        self.assertFalse(is_sensitive_path("environment.ts"))
+
+
+class TestRedactSecrets(unittest.TestCase):
+    def test_api_keys(self):
+        result = redact_secrets("key is sk-abc123def456ghi789jkl012mno345pqr678")
+        self.assertNotIn("sk-abc", result)
+        self.assertIn("[REDACTED]", result)
+
+    def test_github_tokens(self):
+        result = redact_secrets("token: ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef12")
+        self.assertNotIn("ghp_", result)
+        self.assertIn("[REDACTED]", result)
+
+    def test_connection_strings(self):
+        result = redact_secrets("postgres://admin:s3cret@db.example.com:5432/mydb")
+        self.assertNotIn("s3cret", result)
+        self.assertIn("[REDACTED]", result)
+
+    def test_password_assignments(self):
+        result = redact_secrets("PASSWORD=mysecretpass123")
+        self.assertNotIn("mysecretpass", result)
+        self.assertIn("[REDACTED]", result)
+
+    def test_aws_keys(self):
+        result = redact_secrets("AKIAIOSFODNN7EXAMPLE")
+        self.assertNotIn("AKIAIOSFODNN7", result)
+        self.assertIn("[REDACTED]", result)
+
+    def test_normal_text_unchanged(self):
+        text = "Fix the auth bug in src/auth/tokens.ts"
+        self.assertEqual(redact_secrets(text), text)
+
+    def test_empty_string(self):
+        self.assertEqual(redact_secrets(""), "")
+
+    def test_bearer_token_in_curl(self):
+        result = redact_secrets(
+            'curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def"'
+        )
+        self.assertNotIn("eyJhbG", result)
+        self.assertIn("[REDACTED]", result)
 
 
 # ── extract_text ────────────────────────────────────────────────
@@ -636,6 +709,126 @@ class TestFormatSession(unittest.TestCase):
         ]
         result = format_session(lines, since=0, max_bytes=20480)
         self.assertIn("[$ npm test] → Tests: 62 passed, 0 failed", result)
+
+
+    # ── Redaction in output ───────────────────────────────────────
+
+    def test_sensitive_file_read_redacted(self):
+        msg = json.dumps(
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Checking config"},
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Read",
+                        "input": {"file_path": "/app/.env"},
+                    },
+                ],
+            }
+        )
+        result = format_session([msg], since=0, max_bytes=20480)
+        self.assertIn("[Read /app/.env] → [contents redacted]", result)
+
+    def test_secret_in_user_prompt_redacted(self):
+        lines = [
+            _msg(
+                "user",
+                "Use this key: sk-abc123def456ghi789jkl012mno345pqr678",
+            )
+        ]
+        result = format_session(lines, since=0, max_bytes=20480)
+        self.assertNotIn("sk-abc", result)
+        self.assertIn("[REDACTED]", result)
+
+    def test_connection_string_in_bash_redacted(self):
+        msg = json.dumps(
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Bash",
+                        "input": {
+                            "command": "psql postgres://admin:pass123@db:5432/app"
+                        },
+                    }
+                ],
+            }
+        )
+        result = format_session([msg], since=0, max_bytes=20480)
+        self.assertNotIn("pass123", result)
+        self.assertIn("[REDACTED]", result)
+
+    def test_secret_in_tool_output_redacted(self):
+        tool_id = "t_secret"
+        lines = [
+            json.dumps(
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": tool_id,
+                            "name": "Bash",
+                            "input": {"command": "cat .env"},
+                        }
+                    ],
+                }
+            ),
+            json.dumps(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tool_id,
+                            "content": "SECRET_KEY=abc123def456",
+                        }
+                    ],
+                    "toolUseResult": {"stdout": "SECRET_KEY=abc123def456"},
+                }
+            ),
+        ]
+        result = format_session(lines, since=0, max_bytes=20480)
+        self.assertNotIn("abc123def456", result)
+        self.assertIn("[REDACTED]", result)
+
+    def test_normal_output_not_redacted(self):
+        tool_id = "t_safe"
+        lines = [
+            json.dumps(
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": tool_id,
+                            "name": "Bash",
+                            "input": {"command": "git status"},
+                        }
+                    ],
+                }
+            ),
+            json.dumps(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tool_id,
+                            "content": "On branch main",
+                        }
+                    ],
+                    "toolUseResult": {"stdout": "On branch main"},
+                }
+            ),
+        ]
+        result = format_session(lines, since=0, max_bytes=20480)
+        self.assertIn("On branch main", result)
+        self.assertNotIn("[REDACTED]", result)
 
 
 if __name__ == "__main__":

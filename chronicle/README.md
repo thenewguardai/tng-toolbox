@@ -14,20 +14,21 @@ author:  yourname
 date:    2026-03-26T14:32:01Z
 ──────────────────────────────────────────────────────────
 
-👤 The refresh tokens are expiring too fast. Can you add rotation
-   so users don't get logged out mid-session?
+👤 14:22 (+0:00)  The refresh tokens are expiring too fast. Can you
+   add rotation so users don't get logged out mid-session?
 
-🤖 Let me look at the auth module...
-   [Read src/auth/tokens.ts]
+🤖 14:23 (+0:45)  Let me look at the auth module...
+   [Read src/auth/tokens.ts] → 142 lines
    The issue is that refresh tokens have a fixed 15-minute TTL with
    no rotation. I'll implement sliding-window rotation.
 
-👤 What about token replay attacks?
+👤 14:28 (+5:32)  What about token replay attacks?
 
-🤖 Good catch. I'll add a token family ID so if a stolen token
-   is replayed after rotation, the entire family gets invalidated.
+🤖 14:28 (+5:40)  Good catch. I'll add a token family ID so if a
+   stolen token is replayed after rotation, the entire family gets
+   invalidated.
    [Edit src/auth/tokens.ts]
-   [$ npm test]
+   [$ npm test] → Tests: 24 passed, 0 failed
 
 ── end chronicle ─────────────────────────────────────────
 ```
@@ -46,8 +47,11 @@ That's it. Chronicle activates automatically on every `git commit` Claude Code m
 1. A `PostToolUse` hook detects when Claude runs `git commit`
 2. Finds the current session transcript (`~/.claude/projects/…/*.jsonl`)
 3. Extracts only the conversation **since the previous commit** — no redundant context
-4. Formats prompts and responses into a readable log (tool calls summarized compactly)
-5. Depending on `CHRONICLE_MODE`:
+4. Looks back to include the **triggering human prompt**, even if it predates the commit window
+5. Formats prompts and responses with per-message timestamps (`HH:MM (+elapsed)`)
+6. Summarizes tool calls with one-line output excerpts (e.g., `[$ npm test] → Tests passed`)
+7. **Redacts detected secrets** before writing (API keys, connection strings, tokens)
+8. Depending on `CHRONICLE_MODE`:
    - **notes** (default): attaches it to the new commit via `git notes add`
    - **log**: appends it to `.chronicle/log.md` in your repo
    - **both**: does both
@@ -82,13 +86,30 @@ Set `CHRONICLE_MODE=log` or `CHRONICLE_MODE=both` to write conversations to `.ch
 
 > session: 8f2a9c01… · author: yourname
 
-👤 The refresh tokens are expiring too fast...
-🤖 Let me look at the auth module...
+👤 14:22 (+0:00)  The refresh tokens are expiring too fast...
+🤖 14:23 (+0:45)  Let me look at the auth module...
+   [Read src/auth/tokens.ts] → 142 lines
 
 ---
 ```
 
 The log file is tracked by git (not gitignored), so you can commit it as a repo asset whenever you choose. Add `.chronicle/` to your `.gitignore` if you prefer to keep it local.
+
+## Security & Redaction
+
+Chronicle automatically redacts detected secrets before writing to notes or logs:
+
+- **Sensitive file paths**: reads of `.env`, `.pem`, `.key`, `id_rsa`, `credentials.json`, etc. have their content excerpts replaced with `[contents redacted]`
+- **API keys & tokens**: patterns like `sk-...`, `ghp_...`, `AKIA...`, `xox...`, `eyJ...` (JWT) are replaced with `[REDACTED]`
+- **Connection strings**: `postgres://user:pass@host` and similar database URLs are redacted
+- **Secret assignments**: `PASSWORD=...`, `SECRET_KEY=...`, `API_KEY=...` in command output are redacted
+
+**Limitations — review before pushing:**
+- Secrets without recognized prefixes (e.g., a plain password `myP@ss`) are not caught
+- If Claude discusses a secret in prose without using a known assignment pattern, it may pass through
+- `CHRONICLE_FULL=true` stores raw session JSONL with **no redaction** — treat it as sensitive
+
+For public repos, always review `git notes show` and `.chronicle/log.md` before pushing.
 
 ## Configuration
 
@@ -99,9 +120,9 @@ Create a `.chroniclerc` file in your repo root:
 CHRONICLE_MODE=notes
 
 # Also store the raw JSONL transcript as a separate git note (default: false)
-# WARNING: This stores the entire session JSONL in a git note, which can be
-# very large (multi-MB) for long sessions. This will increase your repo size
-# significantly over time. Use for debugging or deep inspection only.
+# WARNING: This stores the ENTIRE unredacted session JSONL in a git note,
+# which can be very large (multi-MB) and may contain sensitive data.
+# Use for debugging or short-lived inspection only.
 CHRONICLE_FULL=false
 
 # Max readable summary size in KB (default: 20)
