@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import unittest
+from datetime import datetime, timezone
 
 # Load format-transcript.py despite the hyphen in the filename
 _script_path = os.path.join(
@@ -15,7 +16,10 @@ fmt = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fmt)
 
 parse_timestamp = fmt.parse_timestamp
+format_time = fmt.format_time
 extract_text = fmt.extract_text
+is_human_prompt = fmt.is_human_prompt
+extract_tool_result_excerpt = fmt.extract_tool_result_excerpt
 summarize_tool = fmt.summarize_tool
 format_session = fmt.format_session
 
@@ -60,9 +64,32 @@ class TestParseTimestamp(unittest.TestCase):
         self.assertEqual(parse_timestamp({"timestamp": "not-a-date"}), 0.0)
 
     def test_field_priority(self):
-        # "timestamp" should be checked first
         msg = {"timestamp": 100, "createdAt": 200}
         self.assertAlmostEqual(parse_timestamp(msg), 100)
+
+
+# ── format_time ─────────────────────────────────────────────────
+
+
+class TestFormatTime(unittest.TestCase):
+    def test_zero_timestamp(self):
+        self.assertEqual(format_time(0, 0), "")
+
+    def test_wall_clock_only(self):
+        ts = datetime(2026, 3, 29, 17, 30, 0, tzinfo=timezone.utc).timestamp()
+        result = format_time(ts, 0)
+        self.assertEqual(result, "17:30")
+
+    def test_with_relative_time(self):
+        base = datetime(2026, 3, 29, 17, 0, 0, tzinfo=timezone.utc).timestamp()
+        ts = datetime(2026, 3, 29, 17, 5, 30, tzinfo=timezone.utc).timestamp()
+        result = format_time(ts, base)
+        self.assertEqual(result, "17:05 (+5:30)")
+
+    def test_zero_elapsed(self):
+        ts = datetime(2026, 3, 29, 17, 0, 0, tzinfo=timezone.utc).timestamp()
+        result = format_time(ts, ts)
+        self.assertEqual(result, "17:00 (+0:00)")
 
 
 # ── extract_text ────────────────────────────────────────────────
@@ -106,6 +133,82 @@ class TestExtractText(unittest.TestCase):
     def test_empty_text_blocks_skipped(self):
         blocks = [{"type": "text", "text": ""}, {"type": "text", "text": "real"}]
         self.assertEqual(extract_text(blocks), "real")
+
+
+# ── is_human_prompt ─────────────────────────────────────────────
+
+
+class TestIsHumanPrompt(unittest.TestCase):
+    def test_string_content(self):
+        self.assertTrue(is_human_prompt({"role": "user", "content": "Fix the bug"}))
+
+    def test_text_blocks(self):
+        msg = {"role": "user", "content": [{"type": "text", "text": "Fix the bug"}]}
+        self.assertTrue(is_human_prompt(msg))
+
+    def test_tool_result_not_human(self):
+        msg = {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "x", "content": "output"}
+            ],
+        }
+        self.assertFalse(is_human_prompt(msg))
+
+    def test_empty_content(self):
+        self.assertFalse(is_human_prompt({"role": "user", "content": ""}))
+        self.assertFalse(is_human_prompt({"role": "user", "content": []}))
+        self.assertFalse(is_human_prompt({}))
+
+    def test_assistant_not_human(self):
+        self.assertFalse(
+            is_human_prompt({"role": "assistant", "content": "I'll fix it"})
+        )
+
+    def test_type_field_fallback(self):
+        self.assertTrue(is_human_prompt({"type": "user", "content": "Hi"}))
+
+    def test_mixed_text_and_tool_result(self):
+        msg = {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "content": "output"},
+                {"type": "text", "text": "some text"},
+            ],
+        }
+        self.assertFalse(is_human_prompt(msg))
+
+
+# ── extract_tool_result_excerpt ─────────────────────────────────
+
+
+class TestExtractToolResultExcerpt(unittest.TestCase):
+    def test_from_tool_use_result_field(self):
+        msg = {"toolUseResult": {"stdout": "Tests: 62 passed\n0 failures"}}
+        self.assertEqual(extract_tool_result_excerpt(msg), "Tests: 62 passed")
+
+    def test_from_content_block(self):
+        msg = {
+            "content": [
+                {"type": "tool_result", "content": "3 files changed, 10 insertions"}
+            ]
+        }
+        self.assertEqual(
+            extract_tool_result_excerpt(msg), "3 files changed, 10 insertions"
+        )
+
+    def test_long_output_truncated(self):
+        msg = {"toolUseResult": {"stdout": "x" * 100}}
+        result = extract_tool_result_excerpt(msg)
+        self.assertLessEqual(len(result), 83)
+        self.assertTrue(result.endswith("..."))
+
+    def test_empty_output(self):
+        msg = {"toolUseResult": {"stdout": ""}}
+        self.assertEqual(extract_tool_result_excerpt(msg), "")
+
+    def test_no_tool_result(self):
+        self.assertEqual(extract_tool_result_excerpt({}), "")
 
 
 # ── summarize_tool ──────────────────────────────────────────────
@@ -159,7 +262,6 @@ class TestSummarizeTool(unittest.TestCase):
         block = {"name": "Search", "input": {"query": "auth handler"}}
         self.assertEqual(summarize_tool(block), "[Search auth handler]")
 
-    # Agent tool — the field-mismatch fix
     def test_agent_with_prompt(self):
         block = {"name": "Agent", "input": {"prompt": "Find the bug in auth"}}
         self.assertEqual(summarize_tool(block), "[Subagent: Find the bug in auth]")
@@ -182,10 +284,8 @@ class TestSummarizeTool(unittest.TestCase):
     def test_agent_truncates_long_prompt(self):
         block = {"name": "Agent", "input": {"prompt": "x" * 100}}
         result = summarize_tool(block)
-        # [Subagent: ] + 60 chars
         self.assertLessEqual(len(result), 75)
 
-    # New tool handlers
     def test_web_search(self):
         block = {"name": "WebSearch", "input": {"query": "python async"}}
         self.assertEqual(summarize_tool(block), "[WebSearch: python async]")
@@ -202,7 +302,6 @@ class TestSummarizeTool(unittest.TestCase):
         block = {"name": "NotebookEdit", "input": {"notebook_path": "/nb.ipynb"}}
         self.assertEqual(summarize_tool(block), "[NotebookEdit /nb.ipynb]")
 
-    # Skipped tools
     def test_tool_result_skipped(self):
         self.assertIsNone(summarize_tool({"name": "tool_result", "input": {}}))
 
@@ -215,7 +314,6 @@ class TestSummarizeTool(unittest.TestCase):
     def test_ask_user_question_skipped(self):
         self.assertIsNone(summarize_tool({"name": "AskUserQuestion", "input": {}}))
 
-    # Unknown tool fallback
     def test_unknown_tool(self):
         block = {"name": "FutureTool", "input": {}}
         self.assertEqual(summarize_tool(block), "[FutureTool]")
@@ -224,15 +322,41 @@ class TestSummarizeTool(unittest.TestCase):
         block = {"input": {}}
         self.assertEqual(summarize_tool(block), "[?]")
 
+    # Tool result excerpts
+    def test_bash_with_result_excerpt(self):
+        block = {"name": "Bash", "input": {"command": "npm test"}}
+        result = summarize_tool(block, pending_result="Tests: 62 passed")
+        self.assertEqual(result, "[$ npm test] → Tests: 62 passed")
+
+    def test_read_with_result_excerpt(self):
+        block = {"name": "Read", "input": {"file_path": "/foo.py"}}
+        result = summarize_tool(block, pending_result="142 lines")
+        self.assertEqual(result, "[Read /foo.py] → 142 lines")
+
+    def test_skipped_tool_ignores_excerpt(self):
+        result = summarize_tool(
+            {"name": "TaskCreate", "input": {}}, pending_result="created"
+        )
+        self.assertIsNone(result)
+
 
 # ── format_session ──────────────────────────────────────────────
 
 
 def _msg(role, content, timestamp=None):
-    """Helper: build a JSONL line."""
+    """Helper: build a JSONL line (flat format)."""
     msg = {"role": role, "content": content}
     if timestamp is not None:
         msg["timestamp"] = timestamp
+    return json.dumps(msg)
+
+
+def _envelope(typ, content, timestamp=None, **extra):
+    """Helper: build a JSONL line in Claude Code's nested envelope format."""
+    msg = {"type": typ, "message": {"role": typ, "content": content}}
+    if timestamp is not None:
+        msg["timestamp"] = timestamp
+    msg.update(extra)
     return json.dumps(msg)
 
 
@@ -243,8 +367,8 @@ class TestFormatSession(unittest.TestCase):
             _msg("assistant", "I'll look into it"),
         ]
         result = format_session(lines, since=0, max_bytes=20480)
-        self.assertIn("👤 Fix the bug", result)
-        self.assertIn("🤖 I'll look into it", result)
+        self.assertIn("Fix the bug", result)
+        self.assertIn("I'll look into it", result)
 
     def test_timestamp_filtering(self):
         lines = [
@@ -256,7 +380,6 @@ class TestFormatSession(unittest.TestCase):
         self.assertIn("New message", result)
 
     def test_messages_with_zero_timestamp_pass_filter(self):
-        # Messages without timestamps should not be filtered out
         lines = [_msg("user", "No timestamp")]
         result = format_session(lines, since=200, max_bytes=20480)
         self.assertIn("No timestamp", result)
@@ -265,6 +388,7 @@ class TestFormatSession(unittest.TestCase):
         self.assertEqual(format_session([], since=0, max_bytes=20480), "empty")
 
     def test_only_filtered_messages(self):
+        # No trigger prompt to look back to either
         lines = [_msg("user", "Old", timestamp=50)]
         self.assertEqual(format_session(lines, since=100, max_bytes=20480), "empty")
 
@@ -320,17 +444,6 @@ class TestFormatSession(unittest.TestCase):
         result = format_session(lines, since=0, max_bytes=20480)
         self.assertIn("real", result)
 
-    def test_multiple_turns(self):
-        lines = [
-            _msg("user", "Question one"),
-            _msg("assistant", "Answer one"),
-            _msg("user", "Question two"),
-            _msg("assistant", "Answer two"),
-        ]
-        result = format_session(lines, since=0, max_bytes=20480)
-        parts = result.split("\n\n")
-        self.assertEqual(len(parts), 4)
-
     def test_skipped_tool_blocks_dont_appear(self):
         msg = json.dumps(
             {
@@ -358,64 +471,171 @@ class TestFormatSession(unittest.TestCase):
         self.assertNotIn("You are helpful", result)
         self.assertIn("Hello", result)
 
+    # ── Nested envelope format ──────────────────────────────────
+
     def test_nested_message_envelope(self):
-        """Claude Code JSONL wraps messages in an outer envelope."""
         lines = [
+            _envelope("user", "Fix the auth bug", timestamp="2026-03-29T17:00:00Z"),
+            _envelope(
+                "assistant",
+                [
+                    {"type": "text", "text": "Looking into it"},
+                    {
+                        "type": "tool_use",
+                        "name": "Read",
+                        "input": {"file_path": "/src/auth.ts"},
+                    },
+                ],
+                timestamp="2026-03-29T17:00:05Z",
+            ),
+        ]
+        result = format_session(lines, since=0, max_bytes=20480)
+        self.assertIn("Fix the auth bug", result)
+        self.assertIn("Looking into it", result)
+        self.assertIn("[Read /src/auth.ts]", result)
+
+    def test_nested_envelope_timestamp_filtering(self):
+        lines = [
+            _envelope("user", "Old message", timestamp="2026-03-29T17:00:00Z"),
+            _envelope("user", "New message", timestamp="2026-03-29T18:00:00Z"),
+        ]
+        cutoff = datetime(2026, 3, 29, 17, 30, tzinfo=timezone.utc).timestamp()
+        result = format_session(lines, since=cutoff, max_bytes=20480)
+        self.assertNotIn("Old message", result)
+        self.assertIn("New message", result)
+
+    # ── Tool result filtering ───────────────────────────────────
+
+    def test_tool_result_user_messages_skipped(self):
+        """User messages that are tool results should not appear as human prompts."""
+        lines = [
+            _envelope("user", "Fix the bug", timestamp="2026-03-29T17:00:00Z"),
             json.dumps(
                 {
                     "type": "user",
-                    "timestamp": "2026-03-29T17:00:00Z",
-                    "message": {"role": "user", "content": "Fix the auth bug"},
+                    "timestamp": "2026-03-29T17:00:10Z",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "abc",
+                                "content": "command output here",
+                            }
+                        ],
+                    },
+                }
+            ),
+            _envelope(
+                "assistant", "Done fixing", timestamp="2026-03-29T17:00:15Z"
+            ),
+        ]
+        result = format_session(lines, since=0, max_bytes=20480)
+        self.assertIn("Fix the bug", result)
+        self.assertIn("Done fixing", result)
+        self.assertNotIn("command output here", result)
+
+    # ── Trigger prompt lookback ─────────────────────────────────
+
+    def test_trigger_prompt_included_before_since(self):
+        """The most recent human prompt before --since should be included."""
+        lines = [
+            _msg("user", "Earlier prompt", timestamp=50),
+            _msg("user", "Triggering prompt", timestamp=150),
+            _msg("assistant", "Working on it", timestamp=250),
+        ]
+        result = format_session(lines, since=200, max_bytes=20480)
+        self.assertIn("Triggering prompt", result)
+        self.assertIn("Working on it", result)
+        self.assertNotIn("Earlier prompt", result)
+
+    def test_trigger_lookback_skips_tool_results(self):
+        """Lookback should find human prompts, not tool results."""
+        lines = [
+            _msg("user", "Human prompt", timestamp=50),
+            json.dumps(
+                {
+                    "role": "user",
+                    "timestamp": 150,
+                    "content": [
+                        {"type": "tool_result", "content": "tool output"}
+                    ],
+                }
+            ),
+            _msg("assistant", "Response after since", timestamp=250),
+        ]
+        result = format_session(lines, since=200, max_bytes=20480)
+        self.assertIn("Human prompt", result)
+        self.assertNotIn("tool output", result)
+
+    def test_no_trigger_prompt_when_since_zero(self):
+        """Lookback is only active when --since > 0."""
+        lines = [
+            _msg("user", "Only message", timestamp=100),
+            _msg("assistant", "Response", timestamp=200),
+        ]
+        result = format_session(lines, since=0, max_bytes=20480)
+        self.assertIn("Only message", result)
+
+    # ── Timestamps in output ────────────────────────────────────
+
+    def test_timestamps_shown_in_output(self):
+        lines = [
+            _msg("user", "Hello", timestamp="2026-03-29T17:00:00Z"),
+            _msg("assistant", "Hi there", timestamp="2026-03-29T17:00:30Z"),
+        ]
+        result = format_session(lines, since=0, max_bytes=20480)
+        self.assertIn("17:00", result)
+        self.assertIn("+0:00", result)
+        self.assertIn("+0:30", result)
+
+    def test_no_timestamps_when_missing(self):
+        lines = [_msg("user", "Hello"), _msg("assistant", "Hi")]
+        result = format_session(lines, since=0, max_bytes=20480)
+        # Should still work without timestamps
+        self.assertIn("Hello", result)
+        self.assertIn("Hi", result)
+
+    # ── Tool result excerpts ────────────────────────────────────
+
+    def test_tool_result_excerpt_in_output(self):
+        """Tool use should show brief output excerpt when available."""
+        tool_use_id = "toolu_abc123"
+        lines = [
+            json.dumps(
+                {
+                    "role": "assistant",
+                    "timestamp": 100,
+                    "content": [
+                        {"type": "text", "text": "Running tests"},
+                        {
+                            "type": "tool_use",
+                            "id": tool_use_id,
+                            "name": "Bash",
+                            "input": {"command": "npm test"},
+                        },
+                    ],
                 }
             ),
             json.dumps(
                 {
-                    "type": "assistant",
-                    "timestamp": "2026-03-29T17:00:05Z",
-                    "message": {
-                        "role": "assistant",
-                        "content": [
-                            {"type": "text", "text": "Looking into it"},
-                            {
-                                "type": "tool_use",
-                                "name": "Read",
-                                "input": {"file_path": "/src/auth.ts"},
-                            },
-                        ],
+                    "role": "user",
+                    "timestamp": 101,
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": "Tests: 62 passed, 0 failed",
+                        }
+                    ],
+                    "toolUseResult": {
+                        "stdout": "Tests: 62 passed, 0 failed",
                     },
                 }
             ),
         ]
         result = format_session(lines, since=0, max_bytes=20480)
-        self.assertIn("👤 Fix the auth bug", result)
-        self.assertIn("🤖 Looking into it", result)
-        self.assertIn("[Read /src/auth.ts]", result)
-
-    def test_nested_envelope_timestamp_filtering(self):
-        """Timestamp from outer envelope should be used for filtering."""
-        lines = [
-            json.dumps(
-                {
-                    "type": "user",
-                    "timestamp": "2026-03-29T17:00:00Z",
-                    "message": {"role": "user", "content": "Old message"},
-                }
-            ),
-            json.dumps(
-                {
-                    "type": "user",
-                    "timestamp": "2026-03-29T18:00:00Z",
-                    "message": {"role": "user", "content": "New message"},
-                }
-            ),
-        ]
-        # Filter since 17:30 UTC
-        from datetime import datetime, timezone
-
-        cutoff = datetime(2026, 3, 29, 17, 30, tzinfo=timezone.utc).timestamp()
-        result = format_session(lines, since=cutoff, max_bytes=20480)
-        self.assertNotIn("Old message", result)
-        self.assertIn("New message", result)
+        self.assertIn("[$ npm test] → Tests: 62 passed, 0 failed", result)
 
 
 if __name__ == "__main__":

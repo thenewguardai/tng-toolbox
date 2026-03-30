@@ -4,7 +4,8 @@ format-transcript.py — Convert Claude Code session JSONL to readable conversat
 
 Reads a session transcript from stdin, filters to messages after --since timestamp,
 and outputs a formatted conversation with user prompts and assistant reasoning.
-Tool calls are summarized compactly. Large transcripts are truncated to --max-kb.
+Tool calls are summarized compactly with brief output excerpts.
+Per-message timestamps shown as HH:MM with relative elapsed time.
 
 Part of chronicle (tng-toolbox).
 """
@@ -12,7 +13,7 @@ Part of chronicle (tng-toolbox).
 import json
 import sys
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 def parse_timestamp(msg: dict) -> float:
@@ -32,6 +33,23 @@ def parse_timestamp(msg: dict) -> float:
     return 0.0
 
 
+def format_time(ts: float, base_ts: float) -> str:
+    """Format a timestamp as 'HH:MM (+M:SS)' relative to base_ts."""
+    if ts <= 0:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        wall = dt.strftime("%H:%M")
+    except (OSError, ValueError):
+        return ""
+
+    if base_ts > 0:
+        elapsed = max(0, int(ts - base_ts))
+        minutes, seconds = divmod(elapsed, 60)
+        return "%s (+%d:%02d)" % (wall, minutes, seconds)
+    return wall
+
+
 def extract_text(content) -> str:
     """Pull plain text from a message content field (string or block list)."""
     if isinstance(content, str):
@@ -47,50 +65,101 @@ def extract_text(content) -> str:
     return ""
 
 
-def summarize_tool(block: dict):
-    """Return a one-line summary of a tool_use block, or None to skip."""
+def is_human_prompt(msg: dict) -> bool:
+    """Return True if this user message contains actual human-typed text (not a tool result)."""
+    role = msg.get("role") or msg.get("type", "")
+    if role != "user":
+        return False
+    content = msg.get("content", "")
+    if isinstance(content, str) and content.strip():
+        return True
+    if isinstance(content, list):
+        has_text = False
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "tool_result":
+                    return False
+                if block.get("type") == "text" and block.get("text", "").strip():
+                    has_text = True
+        return has_text
+    return False
+
+
+def extract_tool_result_excerpt(msg: dict) -> str:
+    """Extract a one-line excerpt from a tool result message."""
+    # Try the toolUseResult field first (has structured stdout/stderr)
+    tool_result = msg.get("toolUseResult", {})
+    if isinstance(tool_result, dict):
+        stdout = tool_result.get("stdout", "")
+        if stdout:
+            first_line = stdout.strip().split("\n")[0]
+            if len(first_line) > 80:
+                first_line = first_line[:77] + "..."
+            return first_line
+
+    # Fall back to content blocks
+    content = msg.get("content", "")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                text = block.get("content", "")
+                if isinstance(text, str) and text.strip():
+                    first_line = text.strip().split("\n")[0]
+                    if len(first_line) > 80:
+                        first_line = first_line[:77] + "..."
+                    return first_line
+    return ""
+
+
+def summarize_tool(block: dict, pending_result: str = "") -> str:
+    """Return a one-line summary of a tool_use block, or None to skip.
+
+    If pending_result is provided, appends a brief excerpt of the tool output.
+    """
     tool = block.get("name", "?")
     inp = block.get("input", {})
+    suffix = ""
+    if pending_result:
+        suffix = " → %s" % pending_result
 
     if tool in ("Read", "View"):
         path = inp.get("file_path") or inp.get("path") or "?"
-        return "[Read %s]" % path
+        return "[Read %s]%s" % (path, suffix)
     if tool == "Bash":
         cmd = inp.get("command", "?")
         if len(cmd) > 80:
             cmd = cmd[:77] + "..."
-        return "[$ %s]" % cmd
+        return "[$ %s]%s" % (cmd, suffix)
     if tool in ("Write", "Edit", "MultiEdit"):
         path = inp.get("file_path") or "?"
-        return "[%s %s]" % (tool, path)
+        return "[%s %s]%s" % (tool, path, suffix)
     if tool in ("Grep", "Glob", "Search"):
         pattern = inp.get("pattern") or inp.get("query") or inp.get("path") or "?"
-        return "[%s %s]" % (tool, pattern)
+        return "[%s %s]%s" % (tool, pattern, suffix)
     if tool == "Agent":
         task = (inp.get("prompt") or inp.get("description") or "?")[:60]
-        return "[Subagent: %s]" % task
+        return "[Subagent: %s]%s" % (task, suffix)
     if tool == "WebSearch":
         query = inp.get("query", "?")
-        return "[WebSearch: %s]" % query
+        return "[WebSearch: %s]%s" % (query, suffix)
     if tool == "WebFetch":
         url = inp.get("url", "?")
-        return "[WebFetch %s]" % url
+        return "[WebFetch %s]%s" % (url, suffix)
     if tool == "Skill":
         skill = inp.get("skill", "?")
-        return "[Skill: %s]" % skill
+        return "[Skill: %s]%s" % (skill, suffix)
     if tool == "NotebookEdit":
         path = inp.get("notebook_path") or inp.get("file_path") or "?"
-        return "[NotebookEdit %s]" % path
+        return "[NotebookEdit %s]%s" % (path, suffix)
     if tool in ("tool_result", "TaskCreate", "TaskUpdate", "TaskGet",
                 "TaskList", "TaskStop", "AskUserQuestion"):
         return None
-    return "[%s]" % tool
+    return "[%s]%s" % (tool, suffix)
 
 
-def format_session(lines, since, max_bytes):
-    """Format JSONL lines into a readable conversation."""
-    output = []
-
+def _parse_messages(lines):
+    """Parse and unwrap JSONL lines into normalized message dicts."""
+    messages = []
     for raw_line in lines:
         raw_line = raw_line.strip()
         if not raw_line:
@@ -101,7 +170,8 @@ def format_session(lines, since, max_bytes):
             continue
 
         # Claude Code JSONL wraps messages in an outer envelope with metadata.
-        # Unwrap: pull role/content from the inner message, keep outer timestamp.
+        # Unwrap: pull role/content from the inner message, keep outer timestamp
+        # and metadata (toolUseResult, etc.).
         if "message" in msg and isinstance(msg["message"], dict):
             inner = msg["message"]
             if "content" in inner:
@@ -109,25 +179,88 @@ def format_session(lines, since, max_bytes):
             if "role" in inner:
                 msg["role"] = inner["role"]
 
-        # Timestamp filter
+        messages.append(msg)
+    return messages
+
+
+def format_session(lines, since, max_bytes):
+    """Format JSONL lines into a readable conversation."""
+    messages = _parse_messages(lines)
+
+    # ── Find the triggering human prompt ────────────────────────
+    # The human prompt that triggered the work often predates the --since
+    # cutoff (user types prompt → previous commit lands → Claude works →
+    # new commit). Only look back if there are no human prompts already
+    # within the window — otherwise the trigger is already included.
+    trigger_index = None
+    if since > 0:
+        has_human_in_window = any(
+            is_human_prompt(m)
+            for m in messages
+            if parse_timestamp(m) == 0 or parse_timestamp(m) >= since
+        )
+        has_anything_in_window = any(
+            parse_timestamp(m) == 0 or parse_timestamp(m) >= since
+            for m in messages
+        )
+        if not has_human_in_window and has_anything_in_window:
+            for i in range(len(messages) - 1, -1, -1):
+                msg = messages[i]
+                ts = parse_timestamp(msg)
+                if ts > 0 and ts < since and is_human_prompt(msg):
+                    trigger_index = i
+                    break
+
+    # ── Build tool result lookup ────────────────────────────────
+    # Map tool_use_id → brief output excerpt so we can annotate tool calls.
+    tool_results = {}
+    for msg in messages:
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    tool_id = block.get("tool_use_id", "")
+                    if tool_id:
+                        excerpt = extract_tool_result_excerpt(msg)
+                        if excerpt:
+                            tool_results[tool_id] = excerpt
+
+    # ── Format messages ─────────────────────────────────────────
+    output = []
+    base_ts = 0.0  # First message timestamp, for relative time
+
+    for i, msg in enumerate(messages):
         ts = parse_timestamp(msg)
+
+        # Apply the --since filter, but allow the trigger prompt through
         if since > 0 and ts > 0 and ts < since:
-            continue
+            if i != trigger_index:
+                continue
 
         role = msg.get("role") or msg.get("type", "")
 
+        # Track base timestamp for relative time display
+        if base_ts == 0.0 and ts > 0 and (role in ("user", "assistant")):
+            base_ts = ts
+
+        time_str = format_time(ts, base_ts)
+        time_prefix = "%s  " % time_str if time_str else ""
+
         if role == "user":
+            # Only show actual human-typed prompts, not tool results
+            if not is_human_prompt(msg):
+                continue
             text = extract_text(msg.get("content", ""))
             if text:
                 # Skip internal system-ish messages
                 if text.startswith("{") and '"type"' in text[:50]:
                     continue
-                output.append("👤 %s" % text)
+                output.append("👤 %s%s" % (time_prefix, text))
 
         elif role == "assistant":
             content = msg.get("content", "")
             if isinstance(content, str) and content.strip():
-                output.append("🤖 %s" % content.strip())
+                output.append("🤖 %s%s" % (time_prefix, content.strip()))
             elif isinstance(content, list):
                 parts = []
                 for block in content:
@@ -138,11 +271,13 @@ def format_session(lines, since, max_bytes):
                         if text:
                             parts.append(text)
                     elif block.get("type") == "tool_use":
-                        summary = summarize_tool(block)
+                        tool_id = block.get("id", "")
+                        excerpt = tool_results.get(tool_id, "")
+                        summary = summarize_tool(block, pending_result=excerpt)
                         if summary:
                             parts.append("  %s" % summary)
                 if parts:
-                    output.append("🤖 " + "\n   ".join(parts))
+                    output.append("🤖 %s%s" % (time_prefix, "\n   ".join(parts)))
 
     if not output:
         return "empty"
