@@ -1,0 +1,12 @@
+{
+  "name": "copilot",
+  "description": "Delegate work to GitHub Copilot CLI from Claude Code. Review, adversarial-review, plan, and rescue commands with --wait/--background, session continuity (--continue/--resume/--name), reasoning-effort, fine-grained tool permissions (--allow-tool/--deny-tool patterns), rescue subagent, internal CLI-runtime/result-handling skills, opt-in Stop-time review gate, and SessionEnd cleanup.",
+  "version": "0.3.0",
+  "author": {
+    "name": "The New Guard AI",
+    "url": "https://thenewguard.ai"
+  },
+  "homepage": "https://github.com/thenewguardai/tng-toolbox/tree/main/copilot-plugin-cc",
+  "repository": "https://github.com/thenewguardai/tng-toolbox",
+  "license": "MIT"
+}

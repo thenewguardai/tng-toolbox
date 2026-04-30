@@ -11,6 +11,12 @@
       "description": "Attach AI conversation transcripts to git commits as git notes — automatic provenance for every commit Claude Code makes",
       "source": "./chronicle",
       "strict": true
+    },
+    {
+      "name": "copilot",
+      "description": "Delegate work to GitHub Copilot CLI from Claude Code — read-only review/plan slash commands and async task delegation with job management",
+      "source": "./copilot-plugin-cc",
+      "strict": true
     }
   ]
 }

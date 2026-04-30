@@ -2,6 +2,11 @@
 
 Where tng-toolbox is headed. The collection focuses on **provenance, transparency, and developer workflow** for AI-assisted coding.
 
+## Shipped
+
+- **chronicle** v0.2.0 — git-notes provenance for AI conversations
+- **copilot** v0.3.0 — delegate work to GitHub Copilot CLI from Claude Code (review, adversarial-review, plan, rescue with `--wait`/`--background`, session continuity (`--continue`/`--resume`/`--name`), `--effort`, fine-grained `--allow-tool`/`--deny-tool` patterns, rescue subagent, opt-in Stop review gate, SessionEnd cleanup) — surface mirrors openai/codex-plugin-cc
+
 ## Planned Plugins
 
 Roughly ordered by build sequence — earlier plugins create data or patterns that later ones depend on.

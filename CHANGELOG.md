@@ -2,6 +2,107 @@
 
 All notable changes to tng-toolbox plugins are documented here. Each plugin tracks its own version in `plugin.json`.
 
+## copilot
+
+### 0.3.0 — 2026-04-30
+
+Doc corrections + the features I previously claimed Copilot CLI didn't have.
+
+**Corrections to v0.2.0 (we got these wrong)**
+
+After reading the [comprehensive Copilot CLI command reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) more carefully:
+
+- `--continue` and `--resume[=VALUE]` **do** exist as global Copilot CLI flags, including `-n NAME` / `--name` for naming a session at start. The earlier "Copilot CLI's programmatic mode is one-shot, no resume" claim was based on a single (less complete) doc page and was wrong.
+- `--effort low|medium|high` (alias `--reasoning-effort`) **does** exist. It's not Codex-only.
+- The default model assertion was inconsistent across pages (Sonnet 4.5 vs Opus 4.5). We no longer hardcode a default; the docs are the source of truth.
+- Classic personal access tokens (`ghp_...`) are **not supported** for Copilot CLI auth — only fine-grained PATs (`github_pat_...`) or OAuth tokens. The setup skill's `ghp_...` example was wrong; replaced with `github_pat_...` and `gh auth token`.
+
+These corrections are propagated through `agents/copilot-rescue.md`, `skills/copilot-cli-runtime/SKILL.md`, `skills/copilot-delegate/SKILL.md`, `skills/copilot-setup/SKILL.md`, `DESIGN.md`, `README.md`, and `CLAUDE.md`.
+
+**New flag support (forwarded to Copilot CLI)**
+
+Every command — `review`, `adversarial-review`, `plan`, `rescue` — now passes through these flags:
+
+- **Session continuity:** `--continue`, `--resume[=ID|name|prefix]`, `-n NAME` / `--name NAME`
+- **Reasoning effort:** `--effort low|medium|high` (alias `--reasoning-effort`)
+- **Fine-grained tool permissions** (repeatable, rich pattern syntax):
+  - `--allow-tool 'shell(git:*)'`, `--allow-tool 'read(.env)'`, `--allow-tool 'write(src/*.ts)'`, `--allow-tool 'url(github.com)'`, `--allow-tool 'ServerName(tool)'`
+  - `--deny-tool 'shell(git push)'` (deny takes precedence over allow)
+  - `--available-tools` / `--excluded-tools` for whole-palette restrictions
+- **Output destination:** `--share-gist` (publishes the session as a secret GitHub gist; companion suppresses its default `--share=<path>` when this is set)
+- **Power-user flags** like `--no-custom-instructions` can be passed via direct invocation of `scripts/copilot-companion.sh`
+
+Caveat surfaced in docs/skills: the official Copilot CLI programmatic-mode (`-p`) examples don't demonstrate `--continue`/`--resume`/`--name`/`--effort` in use. We forward them; if a particular Copilot CLI version doesn't honor them in `-p` mode, the user sees Copilot start a fresh session rather than fail.
+
+**Polish**
+
+- Sync read-only commands (`review`, `adversarial-review`, `plan`) now auto-add `-s` (`--silent`) so output is clean for verbatim relay — matches Copilot CLI's documented best practice for piping. `rescue` does *not* add `-s` (we want the full output preserved in the job log).
+- `meta` file for backgrounded jobs now records `effort`, `name`, `resume`, `continue` alongside the existing fields, so `status` shows the full provenance.
+- `copilot-setup` skill gains a section on the **custom-instructions hierarchy** (`~/.copilot/copilot-instructions.md`, `.github/copilot-instructions.md`, `.github/instructions/**`, `AGENTS.md`, etc.) so users know how to give Copilot project-specific context.
+
+**Architecture**
+
+- Flag parsing factored into `copilot_parse_common_flags` + `copilot_append_common_cmd_flags` helpers in `scripts/lib/common.sh`. Each `cmd_*` function in `lib/run.sh` and `lib/jobs.sh` is now a thin shell over the shared parser, which keeps flag behavior consistent across commands.
+- Mock `tests/mocks/copilot` now echoes `ARGS=...` for flag-passthrough verification (the long `-p` value is masked as `<prompt>` to keep assertions focused).
+- Test suite expanded to 71 cases — 20 new flag-passthrough tests covering `--resume` (both forms), `--continue`, `-n`/`--name`, `--effort`/`--reasoning-effort`, `--allow-tool`/`--deny-tool` rich patterns, `--share-gist` semantics, `-s` presence in sync commands and absence in rescue, `--read-only` suppressing `--allow-all-tools`, plus coverage for `--model` and `--add-dir`.
+
+### 0.2.0 — 2026-04-30
+
+Surface and naming aligned with [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc) so muscle memory carries between the two plugins.
+
+**Surface changes**
+- Renamed `/copilot:task` → `/copilot:rescue` — name parity with codex-plugin-cc
+- Added `/copilot:adversarial-review` — design-challenging review variant (questions assumptions, alternatives, real-world failure modes)
+- Every command now accepts `--wait` / `--background` flags
+  - When neither is given, review-style commands estimate diff size with `git diff --shortstat` and recommend a mode via `AskUserQuestion`
+  - `plan` defaults to `Wait`; `rescue` lets the subagent decide based on task scope
+- All commands gained `disable-model-invocation: true` and `allowed-tools` frontmatter — prevents accidental auto-firing and tightens scope
+
+**New plugin assets**
+- `agents/copilot-rescue.md` — subagent forwarder that the new `/copilot:rescue` slash command invokes via the `Agent` tool
+- `skills/copilot-cli-runtime/SKILL.md` *(internal, `user-invocable: false`)* — runtime Bash contract for the rescue subagent
+- `skills/copilot-result-handling/SKILL.md` *(internal)* — output presentation rules; encodes the **CRITICAL: STOP** policy preventing auto-application of review fixes
+- `prompts/` directory — extracted prompt templates (`review`, `adversarial-review`, `plan`, `stop-review-gate`) with `{{KEY}}` substitution; companion loads them at runtime
+- `hooks/hooks.json` — opt-in `Stop` review gate (gated on `COPILOT_STOP_REVIEW=true`) and `SessionEnd` stale-job cleanup
+- `scripts/stop-review-gate-hook.sh`, `scripts/session-cleanup-hook.sh`
+
+**Architecture refactor**
+- Single dispatcher (`scripts/copilot-companion.sh`) replaces the per-feature standalone scripts (`copilot-run.sh`, `copilot-job.sh`, `copilot-jobs.sh`, `copilot-check.sh`)
+- Sub-libs in `scripts/lib/` (`common.sh`, `check.sh`, `run.sh`, `jobs.sh`) own each subcommand
+- Mirrors codex-plugin-cc's `codex-companion.mjs` structure (in shell, not Node)
+- Job state model (pid + meta + log + share.md + exit_code) preserved unchanged
+
+**Quality**
+- Stop-hook verdict scan is forgiving: finds the first line starting with `ALLOW:` / `BLOCK:` instead of requiring it to be literally line 1, so real Copilot preamble doesn't silently fail the gate
+- New `cleanup` subcommand removes finished job dirs older than `COPILOT_JOB_RETENTION_DAYS` (default 14); running jobs are always skipped
+- Test suite expanded to 51 cases covering the new dispatcher, rescue/wait modes, adversarial-review, prompt-template substitution, and both hook scripts
+
+**Compatibility**
+- The companion's `task` subcommand still aliases to `rescue` for any external scripts still using the old name
+
+### 0.1.0 — 2026-04-29
+
+Initial release.
+
+**Features**
+- `/copilot:setup` — verify Copilot CLI install, Node version (>= 22), and GitHub auth
+- `/copilot:review` — synchronous read-only code review of branch diffs
+- `/copilot:plan` — synchronous read-only implementation planning
+- `/copilot:task` — asynchronous background dispatch; returns a JOB_ID immediately
+- `/copilot:status`, `/copilot:result`, `/copilot:cancel` — manage backgrounded jobs
+- `copilot-delegate` skill — auto-routes "ask Copilot to ..." to `/copilot:task`
+- `copilot-setup` skill — install/auth troubleshooting guidance
+- Process-group-aware cancel: SIGTERM the whole `setsid`'d group, escalate to SIGKILL after 1s
+- Job state persisted under `${TMPDIR:-/tmp}/copilot-plugin/jobs/<JOB_ID>/` (pid, meta, log, share transcript, exit code)
+- `--share` markdown transcript captured per-job for `/copilot:result`
+- Integration test suite using a mock `copilot` binary — 26 cases covering sync, async, cancel, and check flows
+
+**Design corrections (vs. brainstorm sketch)**
+- Removed nonexistent `--continue` / `--resume` session flags — Copilot CLI's programmatic mode is one-shot, not resumable
+- Added required `--no-ask-user` (otherwise programmatic mode hangs on tool prompts)
+- Dropped `gh copilot` binary fallback (different product — the older suggest/explain extension)
+- Did not hardcode a model list — `--model` is passed through unmodified
+
 ## chronicle
 
 ### 0.2.0 — 2026-03-30

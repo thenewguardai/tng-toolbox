@@ -14,7 +14,8 @@ Developer tools and workflow extensions for Claude Code, from [The New Guard](ht
 
 | Plugin | What it does | Status |
 |---|---|---|
-| [chronicle](./chronicle) | Attach AI conversations to git commits as notes — automatic provenance for every commit | ✅ v0.1.0 |
+| [chronicle](./chronicle) | Attach AI conversations to git commits as notes — automatic provenance for every commit | ✅ v0.2.0 |
+| [copilot-plugin-cc](./copilot-plugin-cc) | Delegate work to GitHub Copilot CLI — review, adversarial-review, plan, rescue with `--wait`/`--background`, session continuity, `--effort`, fine-grained tool permissions, subagent forwarder, opt-in Stop review gate | ✅ v0.3.0 |
 
 ## What is This?
 

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Mock copilot CLI for integration tests.
+#
+# Behavior is controlled via env vars set by the test:
+#   MOCK_DELAY    seconds to sleep before exiting (default 0)
+#   MOCK_EXIT     exit code to return (default 0)
+#   MOCK_OUTPUT   text to print on stdout (default "mock output")
+#   MOCK_SHARE_OUTPUT  if set, write this to whatever path follows --share
+#   MOCK_VERSION  what `copilot --version` should print
+#
+# In addition to MOCK_OUTPUT, the mock echoes:
+#   PROMPT=<the -p value>          (if -p / --prompt was passed)
+#   ARGS=<all args, prompt masked> (always — for flag passthrough tests)
+
+set -uo pipefail
+
+# Handle --version specially: never sleep, never look for prompt.
+for arg in "$@"; do
+  if [[ "$arg" == "--version" ]]; then
+    echo "${MOCK_VERSION:-copilot/0.0.0-mock}"
+    exit 0
+  fi
+done
+
+SHARE_PATH=""
+PROMPT=""
+NEXT_IS_SHARE=0
+NEXT_IS_PROMPT=0
+
+# Build a flag-only argv summary for tests to grep. The actual prompt
+# value (which can be huge and/or multi-line) is replaced with <prompt>
+# so test assertions stay focused on flag presence.
+ARGS_LOG=()
+SKIP_NEXT_LOG=0
+for arg in "$@"; do
+  if (( SKIP_NEXT_LOG )); then
+    ARGS_LOG+=("<prompt>")
+    SKIP_NEXT_LOG=0
+  else
+    ARGS_LOG+=("$arg")
+    if [[ "$arg" == "-p" || "$arg" == "--prompt" ]]; then
+      SKIP_NEXT_LOG=1
+    fi
+  fi
+done
+
+for arg in "$@"; do
+  if (( NEXT_IS_SHARE )); then
+    SHARE_PATH="$arg"
+    NEXT_IS_SHARE=0
+    continue
+  fi
+  if (( NEXT_IS_PROMPT )); then
+    PROMPT="$arg"
+    NEXT_IS_PROMPT=0
+    continue
+  fi
+  case "$arg" in
+    --share) NEXT_IS_SHARE=1 ;;
+    --share=*) SHARE_PATH="${arg#--share=}" ;;
+    -p|--prompt) NEXT_IS_PROMPT=1 ;;
+  esac
+done
+
+if [[ -n "$PROMPT" ]]; then
+  echo "PROMPT=$PROMPT"
+fi
+echo "ARGS=${ARGS_LOG[*]}"
+echo "${MOCK_OUTPUT:-mock output}"
+
+if [[ -n "$SHARE_PATH" && -n "${MOCK_SHARE_OUTPUT:-}" ]]; then
+  printf '%s\n' "$MOCK_SHARE_OUTPUT" > "$SHARE_PATH"
+fi
+
+if [[ -n "${MOCK_DELAY:-}" && "$MOCK_DELAY" != "0" ]]; then
+  sleep "$MOCK_DELAY"
+fi
+
+exit "${MOCK_EXIT:-0}"
