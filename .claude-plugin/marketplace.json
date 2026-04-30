@@ -1,7 +1,8 @@
 {
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "tng-toolbox",
   "description": "Git provenance, workflow automation, and developer tools from The New Guard",
-  "author": {
+  "owner": {
     "name": "The New Guard AI",
     "url": "https://thenewguard.ai"
   },
