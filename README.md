@@ -12,10 +12,12 @@ Developer tools and workflow extensions for Claude Code, from [The New Guard](ht
 
 ## Plugins
 
-| Plugin | What it does | Status |
-|---|---|---|
-| [chronicle](./chronicle) | Attach AI conversations to git commits as notes — automatic provenance for every commit | ✅ v0.2.0 |
-| [copilot-plugin-cc](./copilot-plugin-cc) | Delegate work to GitHub Copilot CLI — review, adversarial-review, plan, rescue with `--wait`/`--background`, session continuity, `--effort`, fine-grained tool permissions, subagent forwarder, opt-in Stop review gate | ✅ v0.3.0 |
+| Plugin | Install | What it does | Source |
+|---|---|---|---|
+| **chronicle** | `/plugin install chronicle@tng-toolbox` | Attach AI conversations to git commits as notes — automatic provenance for every commit | [./chronicle](./chronicle) · v0.2.0 |
+| **copilot** | `/plugin install copilot@tng-toolbox` | Delegate work to GitHub Copilot CLI — review, adversarial-review, plan, rescue with `--wait`/`--background`, session continuity, `--effort`, fine-grained tool permissions, subagent forwarder, opt-in Stop review gate | [./copilot-plugin-cc](./copilot-plugin-cc) · v0.3.0 |
+
+> **Note:** Plugin names (used in `/plugin install` and slash command prefixes like `/copilot:*`) may differ from their source directory names. Install with the **Install** column command — not the directory name.
 
 ## What is This?
 
@@ -25,17 +27,19 @@ The collection focuses on **developer workflow**: git provenance, code review, t
 
 ## Install a Plugin
 
-You can install from the marketplace (recommended):
+Install from the marketplace (recommended):
 
 ```
 /plugin marketplace add thenewguardai/tng-toolbox
 /plugin install chronicle@tng-toolbox
+/plugin install copilot@tng-toolbox
 ```
 
 Or install a single plugin directly by URL:
 
 ```
 /plugin install https://github.com/thenewguardai/tng-toolbox/tree/main/chronicle
+/plugin install https://github.com/thenewguardai/tng-toolbox/tree/main/copilot-plugin-cc
 ```
 
 Or clone and install locally:
@@ -43,6 +47,7 @@ Or clone and install locally:
 ```bash
 git clone https://github.com/thenewguardai/tng-toolbox.git
 claude --plugin-dir ./tng-toolbox/chronicle
+claude --plugin-dir ./tng-toolbox/copilot-plugin-cc
 ```
 
 ## Contributing
