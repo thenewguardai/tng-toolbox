@@ -8,7 +8,7 @@
 // `ui.render { component }`, `tool.call { tool }`): each matcher is a distinct
 // registration. So this file owns `session.start` and does everything the mod
 // needs at start; the state tour owns the unmatched `tool.call`; the band
-// tour owns `prompt.submit` and `turn.complete`.
+// tour owns `turn.start` and `turn.complete`.
 //
 // `session.start` fires once when the session is ready, is awaited before the
 // first prompt (so a command registered here is listed by turn one), and fires

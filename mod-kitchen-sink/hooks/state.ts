@@ -27,7 +27,7 @@ import type { RenderInput } from 'claude-code'
 export const PANE = 'sink'
 
 /**
- * Scratch for the turn in flight: reset at `prompt.submit` by the band tour,
+ * Scratch for the turn in flight: reset at `turn.start` by the band tour,
  * bumped at `tool.call` by the state tour, read at `turn.complete`. A module
  * variable on purpose; losing it on a reload costs one turn's band.
  */
