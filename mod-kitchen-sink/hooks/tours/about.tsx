@@ -31,7 +31,7 @@ Esc closes the pane.
 | State | a tool-call counter kept in \`$.state\` | \`tool.call\`, \`atom\`, \`read\`, \`update\` |
 | Signals | status line, toast, log, notice, ask | \`$.ui.status\`, \`$.ui.toast\`, \`$.ui.log\`, \`$.ui.notice\`, \`$.ui.ask\` |
 
-Not a tab: the **band** above the prompt reports the last turn (\`prompt.submit\`,
+Not a tab: the **band** above the prompt reports the last turn (\`turn.start\`,
 \`turn.complete\`, \`ui.render AbovePrompt\`), and \`/sink-now\` answers mid-turn
 (\`immediate: true\`).
 

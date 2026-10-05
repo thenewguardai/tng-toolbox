@@ -25,7 +25,7 @@ keyboard; Esc closes it. `/sink-now` answers even while a turn runs.
 | About | `hooks/tours/about.tsx` | the `Markdown` element; the fallback tab |
 | State | `hooks/tours/state.tsx` | `$.state` atoms with a contract, `read`, `update`, an observe hook on `tool.call` |
 | Signals | `hooks/tours/signals.tsx` | `$.ui.status`, `$.ui.toast`, `$.ui.log`, `$.ui.notice`, `$.ui.ask`, observing a tool result |
-| Band | `hooks/tours/band.tsx` | `prompt.submit`, `turn.complete`, the `AbovePrompt` band, `$.ui.toast`, reading `options` |
+| Band | `hooks/tours/band.tsx` | `turn.start`, `turn.complete`, the `AbovePrompt` band, `$.ui.toast`, reading `options` |
 | Pane helper | `hooks/pane.tsx` | `ui.render` on a Pane, `$.ui.resolve`, the tab bar, `e.props.bodyColumns` |
 
 Planned: elements (Code, diff, Input, Select, Link, Raster), tool deny and

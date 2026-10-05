@@ -8,7 +8,7 @@
 //
 // 1. A module may hook an event WITHOUT a matcher only once. So each unmatched
 //    event is owned by exactly one tour: `session.start` by lifecycle,
-//    `tool.call` by state, `prompt.submit` and `turn.complete` by band. Hooks
+//    `tool.call` by state, `turn.start` and `turn.complete` by band. Hooks
 //    with a matcher may repeat, which is how every tab tour owns its own
 //    `ui.render { component: 'Pane', requestId }` hook.
 // 2. `$` may be passed only to a function declared at the top of the SAME
