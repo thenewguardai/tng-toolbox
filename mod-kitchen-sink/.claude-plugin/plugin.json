@@ -1,0 +1,24 @@
+{
+  "name": "mod-kitchen-sink",
+  "version": "0.1.0",
+  "description": "A teaching mod: one commented tour per Claude Code mods capability, driven from a /sink pane. Not a product; a reference to read and crib from.",
+  "author": { "name": "Matt Ezell" },
+  "keywords": ["mods", "function-hooks", "learning", "example"],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "tone": {
+      "type": "string",
+      "title": "Band tone",
+      "description": "How much the band above the prompt says after each turn: terse (one line) or chatty (adds the turn's end reason and the band's width).",
+      "options": ["terse", "chatty"],
+      "default": "terse"
+    },
+    "longTurnSeconds": {
+      "type": "number",
+      "title": "Long turn threshold (seconds)",
+      "description": "A turn that runs longer than this gets a toast when it ends.",
+      "default": 120,
+      "min": 5
+    }
+  }
+}

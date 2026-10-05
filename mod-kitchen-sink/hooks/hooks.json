@@ -1,0 +1,4 @@
+{
+  "description": "mod-kitchen-sink: one commented tour per mods capability, driven from the /sink pane. The single module is a table of contents that imports one file per tour.",
+  "modules": ["./register.tsx"]
+}

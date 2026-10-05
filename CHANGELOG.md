@@ -2,6 +2,24 @@
 
 All notable changes to tng-toolbox plugins are documented here. Each plugin tracks its own version in `plugin.json`.
 
+## mod-kitchen-sink
+
+### 0.1.0 (unreleased, 2026-10-05)
+
+First cut of the teaching mod (Claude Code function hooks, written against
+2.1.289). Not yet registered in the marketplace: it validates and type-checks
+but has not been loaded live.
+
+- Tours: lifecycle (`session.start`, command registration, the
+  one-unmatched-hook rule), commands (`command.run`, `$.ui.open`), about
+  (`Markdown`, the fallback tab), state (`$.state` atoms with a contract, an
+  observe hook on `tool.call`), signals (`$.ui.status`, `toast`, `log`,
+  `notice`, `ask`), band (`prompt.submit`, `turn.complete`, `AbovePrompt`,
+  `options`).
+- Layout forced by `claude plugin validate`: one owner per unmatched event,
+  `$` passed only to same-file top-level functions, atoms declared in the file
+  that reads them, matcher values as same-file literals. Recorded in the README.
+
 ## copilot
 
 ### 0.3.0 — 2026-04-30
