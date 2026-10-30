@@ -243,9 +243,18 @@ ROUTING_OPTIONS = word_set(
 )
 REDIRECTION_WORDS = word_set("> >> < &> 2> 1> 2>>")
 URL_LIKE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
-WGET_PROXY_SETTING = re.compile(r"^\s*(?:https?|ftp)_proxy\s*=\s*(\S+)", re.IGNORECASE)
+# wgetrc commands (`wget -e name=value`) that route the request, and ones
+# that are known not to. wget ignores case, `_` and `-` in the name; any other
+# command makes the request unresolved.
+WGET_PROXY_COMMANDS = word_set("httpproxy httpsproxy ftpproxy")
+WGET_HARMLESS_COMMANDS = word_set(
+    "robots useproxy checkcertificate timeout tries waitretry verbose quiet "
+    "timestamping continue"
+)
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 HTTPIE_TOOLS = {"http", "https", "xh", "xhs", "httpie"}
+# Programs whose parser accepts a unique prefix of a long option.
+ABBREVIATING_PROGRAMS = HTTPIE_TOOLS | {"wget"}
 # httpie request items after the URL: `key=value`, `key:=json`, `Header:value`,
 # `key==param`, `field@file`.
 HTTPIE_ITEM = re.compile(r"^[^/:=@\s]+(?:==|:=@|:=|=@|=|:|@)")
@@ -805,10 +814,17 @@ def parse_arguments(
         short_values, long_values = table
         if word.startswith("--"):
             name, has_inline, inline = word[2:].partition("=")
-            value = ""
+            if name not in long_values and program in ABBREVIATING_PROGRAMS:
+                matches = [known for known in long_values if known.startswith(name)]
+                name = matches[0] if len(matches) == 1 else name
             if name in long_values:
-                value = inline if has_inline else next(words, "")
-            options.append(("--" + name, value))
+                options.append(("--" + name, inline if has_inline else next(words, "")))
+            elif has_inline and program != "curl":
+                # An unknown `--name=value` could be anything; curl rejects
+                # the `=` form outright, so only other programs get here.
+                options.append(("--unresolved", inline))
+            else:
+                options.append(("--" + name, ""))
             continue
         letters = word[1:]
         for position, letter in enumerate(letters):
@@ -986,14 +1002,17 @@ class ShellScan:
                 add(value, name)
             elif name == "--config":
                 unresolved = True  # a curl config file can set the URL and proxy
+            elif name == "--unresolved":
+                unresolved = True
             elif name == "--execute":
-                setting = WGET_PROXY_SETTING.match(value)
-                if setting:
-                    add(setting.group(1), "--proxy")
+                command, _, setting = value.partition("=")
+                command = re.sub(r"[_-]", "", command.strip().lower())
+                if command in WGET_PROXY_COMMANDS:
+                    add(setting.strip(), "--proxy")
+                elif command not in WGET_HARMLESS_COMMANDS:
+                    unresolved = True
             elif name == "--input-file":
-                listed = read_file(os.path.join(self.cwd, os.path.expanduser(value)))
-                hosts.extend(url_hosts(listed))
-                unresolved = unresolved or not url_hosts(listed)
+                unresolved = unresolved or not self.input_file_hosts(value, hosts)
             elif URL_LIKE.match(value):
                 add(value)
         if program in HTTPIE_TOOLS:
@@ -1013,6 +1032,23 @@ class ShellScan:
             for word in positionals:
                 add(word)
         return unique(hosts), unresolved
+
+    def input_file_hosts(self, value: str, hosts: list[str]) -> bool:
+        """Add the hosts listed in a wget `-i` file. False (unresolved) for
+        stdin, a file the same command could write first, or any line that
+        is not a URL or host."""
+        if value in ("", "-") or self.root.count(value) > 1:
+            return False
+        listed = read_file(os.path.join(self.cwd, os.path.expanduser(value)))
+        lines = [line.strip() for line in listed.splitlines() if line.strip()]
+        if not lines:
+            return False
+        for line in lines:
+            found = url_hosts(line) or bare_host(line)
+            if not found:
+                return False
+            hosts.extend(found)
+        return True
 
     def report(self, labels: list[str], hosts: list[str], unresolved: bool) -> None:
         """Record a request carrying `labels`. A target that could not be
