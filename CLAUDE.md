@@ -134,10 +134,20 @@ code calls an HTTP library) is checked, against its own targets.
 - **Only a top-level `url` clears an MCP call,** and only when no other URL in
   the input is unsafe and no key names a recipient or endpoint. A link inside
   an email body or a document is content and must not vouch for the call.
-- **Short option clusters are walked the way curl reads them:** the first
-  value-taking flag eats the rest of the word or the next word, so
-  `-sxhost:8080` is a proxy. httpie's `key=value` items are skipped only
-  after its URL; for every other tool an argument with `=` is a target.
+- **Each program has its own option table** (`CURL_*`, `WGET_*`, `HTTPIE_*`),
+  copied from `curl --help all` and `wget --help` on the versions named
+  beside them. A shared table let wget's `-O <file>` swallow a curl target.
+  When curl or wget gain options, regenerate the tables from `--help`; an
+  option missing from a table is read as a flag, so its value becomes a
+  positional target (fails closed). Short clusters are walked as getopt
+  does, so `-sxhost:8080` is a proxy.
+- **httpie is `[METHOD] URL [ITEM...]`** with METHOD any all-letters first
+  word followed by another word, exactly as httpie decides. Items are skipped
+  only when their key has no dot.
+- **A parser is never complete.** Every review round found another
+  differential between this parser and the real tools. The defaults that
+  matter are the fail-closed ones: unknown argument, unknown target, option
+  value that is a URL, too-deep nesting, all refuse when a value is present.
 - **`gh` targets one host** (`$GH_HOST` or github.com). URLs in `--body` text
   are content, not targets.
 - **The deny reason never contains the value.** Transcripts are stored and

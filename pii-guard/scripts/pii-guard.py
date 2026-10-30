@@ -79,7 +79,7 @@ import shlex
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from typing import Iterator, List, Tuple
+from typing import List, Tuple
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 BYPASS = re.compile(r"\bPII_GUARD=allow\b")
@@ -171,104 +171,79 @@ RUNTIME_SOURCES = re.compile(
 )
 RUNTIME_LABEL = "an identity read at run time (git config, git log, .claude.json)"
 
-# Options of curl, wget and httpie whose next word is a value, not a target.
-VALUE_OPTIONS = {
-    "-d",
-    "--data",
-    "--data-raw",
-    "--data-binary",
-    "--data-urlencode",
-    "--json",
-    "-H",
-    "--header",
-    "-A",
-    "--user-agent",
-    "-F",
-    "--form",
-    "--form-string",
-    "-e",
-    "--referer",
-    "-b",
-    "--cookie",
-    "-c",
-    "--cookie-jar",
-    "-o",
-    "--output",
-    "-u",
-    "--user",
-    "-X",
-    "--request",
-    "-w",
-    "--write-out",
-    "-T",
-    "--upload-file",
-    "--connect-timeout",
-    "-m",
-    "--max-time",
-    "--retry",
-    "-r",
-    "--range",
-    "-K",
-    "--config",
-    "-O",
-    "-U",
-    "--post-data",
-    "--body-data",
-    "--output-document",
-    "-P",
-    "--directory-prefix",
-    "-t",
-    "--tries",
-    "-D",
-    "--dump-header",
-    "--cacert",
-    "--cert",
-    "--key",
-    "-E",
-    "--retry-delay",
-    "--retry-max-time",
-    "--limit-rate",
-    "--max-filesize",
-    "--keepalive-time",
-    "--expect100-timeout",
-    "--speed-limit",
-    "--speed-time",
-    "-Y",
-    "-y",
-    "-C",
-    "--continue-at",
-    "--interface",
-    "--local-port",
-    "--oauth2-bearer",
-    "--aws-sigv4",
-    "--variable",
-    "--url-query",
-    "--data-ascii",
-    "--header-file",
-    "--post-file",
-    "--timeout",
-    "--wait",
-    "-a",
-    "--append-output",
-    "--max-redirs",
+
+def word_set(text: str) -> frozenset[str]:
+    return frozenset(text.split())
+
+
+# Options that take a value, per program, so a value is never read as a
+# target and a target is never swallowed as a value. Taken from
+# `curl --help all` (8.18.0), `wget --help` (1.25.0) and httpie's
+# documented CLI; a long option may also be written `--name=value`.
+CURL_SHORT_VALUES = frozenset("AbcCdDeEFhHKmoPQrtTuUwxXyYz")
+CURL_LONG_VALUES = word_set(
+    "abstract-unix-socket alt-svc aws-sigv4 cacert capath cert cert-type "
+    "ciphers config connect-timeout connect-to continue-at cookie cookie-jar "
+    "create-file-mode crlfile curves data data-ascii data-binary data-raw "
+    "data-urlencode delegation dns-interface dns-ipv4-addr dns-ipv6-addr "
+    "dns-servers doh-url dump-header ech egd-file engine etag-compare "
+    "etag-save expect100-timeout form form-string ftp-account "
+    "ftp-alternative-to-user ftp-method ftp-port ftp-ssl-ccc-mode "
+    "happy-eyeballs-timeout-ms haproxy-clientip header help hostpubmd5 "
+    "hostpubsha256 hsts interface ip-tos ipfs-gateway json keepalive-cnt "
+    "keepalive-time key key-type knownhosts krb libcurl limit-rate local-port "
+    "login-options mail-auth mail-from mail-rcpt max-filesize max-redirs "
+    "max-time netrc-file noproxy oauth2-bearer output output-dir parallel-max "
+    "parallel-max-host pass pinnedpubkey preproxy proto proto-default "
+    "proto-redir proxy proxy-cacert proxy-capath proxy-cert proxy-cert-type "
+    "proxy-ciphers proxy-crlfile proxy-header proxy-key proxy-key-type "
+    "proxy-pass proxy-pinnedpubkey proxy-service-name proxy-tls13-ciphers "
+    "proxy-tlsauthtype proxy-tlspassword proxy-tlsuser proxy-user pubkey "
+    "quote random-file range rate referer request request-target resolve "
+    "retry retry-delay retry-max-time sasl-authzid service-name sigalgs "
+    "socks4 socks4a socks5 socks5-gssapi-service socks5-hostname speed-limit "
+    "speed-time ssl-sessions stderr telnet-option tftp-blksize time-cond "
+    "tls-max tls13-ciphers tlsauthtype tlspassword tlsuser trace trace-ascii "
+    "trace-config unix-socket upload-file upload-flags url url-query user "
+    "user-agent variable vlan-priority write-out"
+)
+WGET_SHORT_VALUES = frozenset("eoaiBtOTwQPUlARDIX")
+WGET_LONG_VALUES = word_set(
+    "accept accept-regex append-output backups base bind-address body-data "
+    "body-file ca-certificate ca-directory certificate certificate-type "
+    "ciphers compression config connect-timeout crl-file cut-dirs "
+    "default-page directory-prefix dns-timeout domains exclude-directories "
+    "exclude-domains execute follow-tags ftp-password ftp-user header "
+    "http-password http-user ignore-tags include-directories input-file level "
+    "limit-rate load-cookies local-encoding method output-document "
+    "output-file password pinnedpubkey post-data post-file prefer-family "
+    "private-key private-key-type progress proxy-password proxy-user quota "
+    "read-timeout referer regex-type reject rejected-log reject-regex "
+    "remote-encoding report-speed restrict-file-names retry-on-http-error "
+    "save-cookies secure-protocol start-pos timeout tries use-askpass user "
+    "user-agent wait waitretry warc-dedup warc-file warc-header warc-max-size "
+    "warc-tempdir"
+)
+HTTPIE_SHORT_VALUES = frozenset("aAopsP")
+HTTPIE_LONG_VALUES = word_set(
+    "auth auth-type session session-read-only output verify cert cert-key "
+    "cert-key-pass proxy timeout max-redirects style print pretty "
+    "format-options boundary default-scheme ssl ciphers history-print "
+    "response-charset response-mime unsorted"
+)
+OPTION_TABLES = {
+    "curl": (CURL_SHORT_VALUES, CURL_LONG_VALUES),
+    "wget": (WGET_SHORT_VALUES, WGET_LONG_VALUES),
 }
 
 # Options whose value says where the request really goes.
-ROUTING_OPTIONS = {
-    "-x",
-    "--proxy",
-    "--preproxy",
-    "--socks4",
-    "--socks4a",
-    "--socks5",
-    "--socks5-hostname",
-    "--doh-url",
-    "--url",
-    "--connect-to",
-    "--resolve",
-}
-# Short curl/wget options that take a value, so `-sA "UA"` skips the "UA".
-SHORT_VALUE_FLAGS = set("dHAFebcouXwTmrKOUPtDECYya")
+ROUTING_OPTIONS = word_set(
+    "--proxy --preproxy --socks4 --socks4a --socks5 --socks5-hostname "
+    "--doh-url --url --connect-to --resolve"
+)
+REDIRECTION_WORDS = word_set("> >> < &> 2> 1> 2>>")
+URL_LIKE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+WGET_PROXY_SETTING = re.compile(r"^\s*(?:https?|ftp)_proxy\s*=\s*(\S+)", re.IGNORECASE)
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 HTTPIE_TOOLS = {"http", "https", "xh", "xhs", "httpie"}
 # httpie request items after the URL: `key=value`, `key:=json`, `Header:value`,
@@ -789,17 +764,61 @@ def bare_host(word: str) -> list[str]:
     return []
 
 
-def short_option_proxy(word: str, words: Iterator[str]) -> str | None:
-    """Walk a short option cluster (`-sS`, `-sA UA`, `-sxhost:8080`) the way
-    curl does: the first flag that takes a value consumes the rest of the
-    word, or the next word when nothing follows. Returns the proxy when that
-    flag is `x`; None otherwise."""
-    letters = word[1:]
-    for position, letter in enumerate(letters):
-        if letter == "x" or letter in SHORT_VALUE_FLAGS:
-            value = letters[position + 1 :] or next(words, "")
-            return value if letter == "x" else None
-    return None
+SHORT_ALIASES = {
+    "curl": {"-x": "--proxy", "-K": "--config"},
+    "wget": {"-e": "--execute", "-i": "--input-file"},
+}
+
+
+def parse_arguments(
+    program: str, args: list[str]
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Split a network tool's arguments into (option, value) pairs and
+    positional words with that program's own option table, reading short
+    clusters the way getopt does: the first value-taking flag consumes the
+    rest of the word, or the next word when nothing follows. A program with
+    no table keeps every non-option word positional, so nothing is skipped."""
+    if program in HTTPIE_TOOLS:
+        table: tuple[frozenset[str], frozenset[str]] | None = (
+            HTTPIE_SHORT_VALUES,
+            HTTPIE_LONG_VALUES,
+        )
+    else:
+        table = OPTION_TABLES.get(program)
+    options: list[tuple[str, str]] = []
+    positionals: list[str] = []
+    words = iter(args)
+    for word in words:
+        if word in REDIRECTION_WORDS:
+            next(words, None)
+            continue
+        if REDIRECTION.match(word):
+            continue
+        if word == "--":
+            positionals.extend(words)
+            break
+        if not word.startswith("-") or word == "-":
+            positionals.append(word)
+            continue
+        if table is None:
+            continue
+        short_values, long_values = table
+        if word.startswith("--"):
+            name, has_inline, inline = word[2:].partition("=")
+            value = ""
+            if name in long_values:
+                value = inline if has_inline else next(words, "")
+            options.append(("--" + name, value))
+            continue
+        letters = word[1:]
+        for position, letter in enumerate(letters):
+            if letter in short_values:
+                options.append(
+                    ("-" + letter, letters[position + 1 :] or next(words, ""))
+                )
+                break
+            options.append(("-" + letter, ""))
+    return options, positionals
 
 
 def routing_hosts(option: str, value: str) -> list[str]:
@@ -936,62 +955,63 @@ class ShellScan:
 
     def targets(self, args: list[str], program: str) -> tuple[list[str], bool]:
         """(hosts the request goes to, whether some target could not be
-        worked out). Every positional argument counts: one that is neither a
-        URL nor a bare host makes the request unresolved. Proxy, `--resolve`
-        and `--connect-to` values and `*_proxy` variables are targets too."""
+        worked out). Every positional argument counts, and one that is
+        neither a URL nor a bare host makes the request unresolved. Proxies,
+        `--resolve`, `--connect-to`, wget's `-e http_proxy=` and `-i` file,
+        `*_proxy` variables, and any option value that is itself a URL count
+        too."""
         hosts: list[str] = []
         unresolved = False
+
+        def add(word: str, option: str = "") -> None:
+            nonlocal unresolved
+            for expanded in self.expand(word):
+                if option:
+                    found = routing_hosts(option, expanded)
+                else:
+                    if program in HTTPIE_TOOLS and expanded.startswith(":"):
+                        expanded = "localhost" + expanded
+                    found = url_hosts(expanded) or bare_host(expanded)
+                hosts.extend(found)
+                unresolved = unresolved or not found
+
         for name, values in self.assigned.items():
             if PROXY_VARIABLE.match(name):
                 for value in values:
-                    hosts += routing_hosts("--proxy", value)
-        url_seen = False
-        words = iter(args)
-        for word in words:
-            option, has_inline, inline = word.partition("=")
-            if (
-                word.startswith("--")
-                and option in ROUTING_OPTIONS
-                or word in ROUTING_OPTIONS
-            ):
-                value = inline if has_inline else next(words, "")
-                for expanded in self.expand(value):
-                    found = routing_hosts(option, expanded)
-                    hosts += found
-                    unresolved = unresolved or not found
-                continue
-            if word in VALUE_OPTIONS or word in (
-                ">",
-                ">>",
-                "<",
-                "&>",
-                "2>",
-                "1>",
-                "2>>",
-            ):
-                next(words, None)
-                continue
-            if REDIRECTION.match(word):
-                continue
-            if word.startswith("-"):
-                if not word.startswith("--"):
-                    proxy = short_option_proxy(word, words)
-                    if proxy is not None:
-                        for expanded in self.expand(proxy):
-                            found = routing_hosts("--proxy", expanded)
-                            hosts += found
-                            unresolved = unresolved or not found
-                continue
-            if program in HTTPIE_TOOLS:
-                if word in HTTP_METHODS:
+                    add(value, "--proxy")
+        options, positionals = parse_arguments(program, args)
+        for name, value in options:
+            name = SHORT_ALIASES.get(program, {}).get(name, name)
+            if name in ROUTING_OPTIONS:
+                add(value, name)
+            elif name == "--config":
+                unresolved = True  # a curl config file can set the URL and proxy
+            elif name == "--execute":
+                setting = WGET_PROXY_SETTING.match(value)
+                if setting:
+                    add(setting.group(1), "--proxy")
+            elif name == "--input-file":
+                listed = read_file(os.path.join(self.cwd, os.path.expanduser(value)))
+                hosts.extend(url_hosts(listed))
+                unresolved = unresolved or not url_hosts(listed)
+            elif URL_LIKE.match(value):
+                add(value)
+        if program in HTTPIE_TOOLS:
+            # httpie: `[METHOD] URL [ITEM...]`, where METHOD is any all-letters
+            # first word followed by another word.
+            if len(positionals) >= 2 and positionals[0].isalpha():
+                positionals = positionals[1:]
+            if positionals:
+                add(positionals[0])
+            for item in positionals[1:]:
+                separator = HTTPIE_ITEM.match(item)
+                key = item[: separator.end()] if separator else ""
+                if separator and "." not in key and "://" not in item:
                     continue
-                if url_seen and HTTPIE_ITEM.match(word) and "://" not in word:
-                    continue
-                url_seen = True
-            for expanded in self.expand(word):
-                found = url_hosts(expanded) or bare_host(expanded)
-                hosts += found
-                unresolved = unresolved or not found
+                add(item)
+        else:
+            for word in positionals:
+                add(word)
         return unique(hosts), unresolved
 
     def report(self, labels: list[str], hosts: list[str], unresolved: bool) -> None:
