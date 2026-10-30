@@ -46,8 +46,9 @@ Other tools:
   a later command runs it. Prose, notes and data files are not checked.
 - WebFetch: the URL, unless its host is safe. WebSearch: the query.
 - Any `mcp__*` tool: its whole input, unless the tool matches `allow_tools`
-  or its top-level `url` (a browser navigate) is a safe host. A URL elsewhere
-  in the input is content and clears nothing. A browser form fill carries no
+  or its top-level `url` (a browser navigate) is a safe host while no other
+  URL in the input is unsafe and no field names a recipient or endpoint. A
+  URL elsewhere in the input is content and clears nothing. A browser form fill carries no
   URL, so it is refused unless its tool is allowed.
 
 The deny reason names the kind of value (never the value itself, so the
@@ -78,7 +79,7 @@ import shlex
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import Iterator, List, Tuple
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 BYPASS = re.compile(r"\bPII_GUARD=allow\b")
@@ -269,6 +270,16 @@ ROUTING_OPTIONS = {
 # Short curl/wget options that take a value, so `-sA "UA"` skips the "UA".
 SHORT_VALUE_FLAGS = set("dHAFebcouXwTmrKOUPtDECYya")
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+HTTPIE_TOOLS = {"http", "https", "xh", "xhs", "httpie"}
+# httpie request items after the URL: `key=value`, `key:=json`, `Header:value`,
+# `key==param`, `field@file`.
+HTTPIE_ITEM = re.compile(r"^[^/:=@\s]+(?:==|:=@|:=|=@|=|:|@)")
+# Input keys that name where an MCP call sends something.
+DESTINATION_KEY = re.compile(
+    r"^(?:to|cc|bcc|recipients?|webhook\w*|endpoint|callback\w*|channel\w*"
+    r"|host|server|domain|address|email)$",
+    re.IGNORECASE,
+)
 PROXY_VARIABLE = re.compile(r"^(?:https?|all|ftp)_proxy$", re.IGNORECASE)
 REDIRECTION = re.compile(r"^\d*(?:>>?|<|&>|>&)")
 HOST_ARGUMENT = re.compile(
@@ -778,6 +789,19 @@ def bare_host(word: str) -> list[str]:
     return []
 
 
+def short_option_proxy(word: str, words: Iterator[str]) -> str | None:
+    """Walk a short option cluster (`-sS`, `-sA UA`, `-sxhost:8080`) the way
+    curl does: the first flag that takes a value consumes the rest of the
+    word, or the next word when nothing follows. Returns the proxy when that
+    flag is `x`; None otherwise."""
+    letters = word[1:]
+    for position, letter in enumerate(letters):
+        if letter == "x" or letter in SHORT_VALUE_FLAGS:
+            value = letters[position + 1 :] or next(words, "")
+            return value if letter == "x" else None
+    return None
+
+
 def routing_hosts(option: str, value: str) -> list[str]:
     """Hosts named by a proxy, `--resolve host:port:addr` or
     `--connect-to host:port:target:port` value."""
@@ -910,7 +934,7 @@ class ShellScan:
             results.append(expanded)
         return results
 
-    def targets(self, args: list[str]) -> tuple[list[str], bool]:
+    def targets(self, args: list[str], program: str) -> tuple[list[str], bool]:
         """(hosts the request goes to, whether some target could not be
         worked out). Every positional argument counts: one that is neither a
         URL nor a bare host makes the request unresolved. Proxy, `--resolve`
@@ -921,6 +945,7 @@ class ShellScan:
             if PROXY_VARIABLE.match(name):
                 for value in values:
                     hosts += routing_hosts("--proxy", value)
+        url_seen = False
         words = iter(args)
         for word in words:
             option, has_inline, inline = word.partition("=")
@@ -949,19 +974,20 @@ class ShellScan:
             if REDIRECTION.match(word):
                 continue
             if word.startswith("-"):
-                if not word.startswith("--") and len(word) > 2:
-                    if word[-1] == "x":
-                        for expanded in self.expand(next(words, "")):
-                            hosts += routing_hosts("--proxy", expanded)
-                    elif word[-1] in SHORT_VALUE_FLAGS:
-                        next(words, None)
+                if not word.startswith("--"):
+                    proxy = short_option_proxy(word, words)
+                    if proxy is not None:
+                        for expanded in self.expand(proxy):
+                            found = routing_hosts("--proxy", expanded)
+                            hosts += found
+                            unresolved = unresolved or not found
                 continue
-            if (
-                word in HTTP_METHODS
-                or "=" in word.split("/", 1)[0]
-                and "://" not in word
-            ):
-                continue
+            if program in HTTPIE_TOOLS:
+                if word in HTTP_METHODS:
+                    continue
+                if url_seen and HTTPIE_ITEM.match(word) and "://" not in word:
+                    continue
+                url_seen = True
             for expanded in self.expand(word):
                 found = url_hosts(expanded) or bare_host(expanded)
                 hosts += found
@@ -1035,7 +1061,7 @@ class ShellScan:
             )
             return
         if kind:
-            hosts, unresolved = self.targets(args)
+            hosts, unresolved = self.targets(args, program)
             labels = self.labels_in(payload) + (
                 self.carriers.get(program, []) if kind == "sender" else []
             )
@@ -1208,19 +1234,36 @@ def problem_for(
 def mcp_problem(
     tool: str, tool_input: dict[str, object], config: Config
 ) -> Finding | None:
-    """Only a top-level `url` (a browser navigate) can clear an MCP call; a URL
-    elsewhere in the input is content, so it cannot vouch for the call."""
+    """Only a safe top-level `url` (a browser navigate) can clear an MCP call,
+    and only when no other URL in the input is unsafe and no field names a
+    recipient or endpoint. A URL in content cannot vouch for the call."""
     if any(fnmatch.fnmatchcase(tool, pattern) for pattern in config.allow_tools):
         return None
-    labels = matched_labels(json.dumps(tool_input, ensure_ascii=False), config.values)
+    text = json.dumps(tool_input, ensure_ascii=False)
+    labels = matched_labels(text, config.values)
     if not labels:
         return None
     url = tool_input.get("url")
-    hosts = url_hosts(url) if isinstance(url, str) else []
-    if not hosts:
+    if not isinstance(url, str) or not url_hosts(url):
         return labels, []
-    unsafe = [host for host in hosts if not host_is_safe(host, config.safe_hosts)]
-    return (labels, unsafe) if unsafe else None
+    everything = unique(url_hosts(url) + url_hosts(text))
+    unsafe = [host for host in everything if not host_is_safe(host, config.safe_hosts)]
+    if unsafe:
+        return labels, unsafe
+    if any(DESTINATION_KEY.match(key) for key in input_keys(tool_input)):
+        return labels, []
+    return None
+
+
+def input_keys(value: object) -> list[str]:
+    """Every dict key in a tool input, at any depth."""
+    if isinstance(value, dict):
+        return [str(key) for key in value] + [
+            key for item in value.values() for key in input_keys(item)
+        ]
+    if isinstance(value, list):
+        return [key for item in value for key in input_keys(item)]
+    return []
 
 
 # ── Output ──────────────────────────────────────────────────────

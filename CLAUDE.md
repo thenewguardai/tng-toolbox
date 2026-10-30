@@ -131,8 +131,13 @@ code calls an HTTP library) is checked, against its own targets.
   the reason more specific. Rerouting options (`-x`, `--resolve`,
   `--connect-to`, `*_proxy=`) are targets, not skipped values. Hitting the
   follow-depth limit fails closed.
-- **Only a top-level `url` clears an MCP call.** A link inside an email body
-  or a document is content and must not vouch for the call.
+- **Only a top-level `url` clears an MCP call,** and only when no other URL in
+  the input is unsafe and no key names a recipient or endpoint. A link inside
+  an email body or a document is content and must not vouch for the call.
+- **Short option clusters are walked the way curl reads them:** the first
+  value-taking flag eats the rest of the word or the next word, so
+  `-sxhost:8080` is a proxy. httpie's `key=value` items are skipped only
+  after its URL; for every other tool an argument with `=` is a target.
 - **`gh` targets one host** (`$GH_HOST` or github.com). URLs in `--body` text
   are content, not targets.
 - **The deny reason never contains the value.** Transcripts are stored and

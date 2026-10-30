@@ -106,8 +106,9 @@ full of your phone number is fine.
 **WebFetch** (the URL; the prompt never reaches the site), **WebSearch** (the
 query), and **every `mcp__*` tool** (its whole input, unless the tool is in
 `allow_tools` or its top-level `url`, as in a browser navigate, is a safe
-host; a URL elsewhere in the input, such as a link in an email body, clears
-nothing). A browser form fill carries no URL,
+host while no other URL in the input is unsafe and no field names a recipient
+or endpoint (`to`, `webhook`, ...); a URL elsewhere in the input, such as a
+link in an email body, clears nothing). A browser form fill carries no URL,
 so it is refused unless the tool is allowed.
 
 ## When it refuses

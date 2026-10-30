@@ -24,8 +24,11 @@ send it" instruction was in the context.
 - Targets include bare hosts and rerouting (`-x`/`--proxy`, `--resolve`,
   `--connect-to`, `*_proxy=`); any target that cannot be worked out makes the
   request unsafe, a safe URL elsewhere never clears it, and nesting past the
-  follow limit fails closed. MCP calls are cleared only by a safe top-level
-  `url`, and `allow_paths` matches the resolved path.
+  follow limit fails closed. Short option clusters are parsed as curl reads
+  them (`-sxhost:8080` is a proxy), and only httpie's request items are
+  skipped as non-targets. MCP calls are cleared only by a safe top-level
+  `url` with no other unsafe URL and no recipient or endpoint field, and
+  `allow_paths` matches the resolved path.
 - Code files are checked when written, so a fetch script is refused before
   it ever runs. WebFetch URLs, WebSearch queries and every MCP tool input are
   checked too.
