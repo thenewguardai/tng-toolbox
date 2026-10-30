@@ -2,6 +2,38 @@
 
 All notable changes to tng-toolbox plugins are documented here. Each plugin tracks its own version in `plugin.json`.
 
+## pii-guard
+
+### 0.1.0 (2026-10-30)
+
+First release. A `PreToolUse` hook that refuses tool calls that would send
+the user's personal details to an outside service, built after an audit found
+the Claude account email in 75 commands to outside hosts (60 in curl
+User-Agents, mostly SEC EDGAR, plus news sites and anthropic.com; 15 as
+`mailto=`/`email=` query parameters), all made while Claude Code's own "never
+send it" instruction was in the context.
+
+- Protects the account email and `git config user.email` with no setup;
+  `values` and `patterns` in `~/.config/pii-guard/config.json` add the rest.
+- Bash commands are split into statements and only requests are checked:
+  network tools, `gh`, functions that wrap them, and interpreters whose code
+  calls an HTTP library (inline or a script file on disk). Shell variables,
+  functions, pipes, heredocs, `for` loop targets, `bash -c`, `eval` and `ssh`
+  are followed. Commit messages and notes that mention curl next to an
+  address pass.
+- Code files are checked when written, so a fetch script is refused before
+  it ever runs. WebFetch URLs, WebSearch queries and every MCP tool input are
+  checked too.
+- Denials name the kind of value (never the value) and carry the fix: the
+  configured `contact`, or no contact. `PII_GUARD=allow` sends anyway;
+  `allow_tools`, `allow_paths` and `safe_hosts` cover the standing cases.
+- Replayed against every recorded tool call on the audited machine: refuses
+  each request the audit confirmed as a leak (SEC EDGAR, anthropic.com,
+  Crossref, comics.org) and none of the commit messages, local board posts
+  or note writes that a plain "address plus URL" search flags.
+- Verified on Claude Code 2.1.314: the deny holds in `-p` mode under
+  `--permission-mode auto` and inside subagents.
+
 ## mod-kitchen-sink
 
 ### 0.1.0 (unreleased, 2026-10-05)

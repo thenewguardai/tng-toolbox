@@ -5,6 +5,7 @@ Where tng-toolbox is headed. The collection focuses on **provenance, transparenc
 ## Shipped
 
 - **chronicle** v0.2.0 — git-notes provenance for AI conversations
+- **pii-guard** v0.1.0: refuse tool calls that would send the user's personal details to an outside service
 - **copilot** v0.3.0 — delegate work to GitHub Copilot CLI from Claude Code (review, adversarial-review, plan, rescue with `--wait`/`--background`, session continuity (`--continue`/`--resume`/`--name`), `--effort`, fine-grained `--allow-tool`/`--deny-tool` patterns, rescue subagent, opt-in Stop review gate, SessionEnd cleanup) — surface mirrors openai/codex-plugin-cc
 
 ## Planned Plugins
@@ -202,6 +203,20 @@ pane, wiki recall on prompt submit, a fleet and VRAM pane, a lab-notebook captur
 articles) are recorded in that person's config repo roadmap, not in this marketplace.
 If one generalizes (a Kanban pane over any REST board, say), it comes back here with
 its endpoints in `userConfig`.
+
+## pii-guard Improvements
+
+- **Browser form fills by page.** `form_input` and typing carry a tab id, not a
+  URL, so v0.1.0 refuses any fill holding a protected value unless the tool is
+  in `allow_tools`. Track each tab's last known URL (from `navigate` input and
+  `tabs_context` results) so fills on your own sign-up pages (a `safe_hosts`
+  entry) pass and others are refused. Stale URLs after a click are the risk to
+  design around.
+- **Run-time sources beyond git.** A program that reads an address from a
+  config file or database at run time is not seen. Option: a `sources` list of
+  files whose reads, in a command that also makes a request, count as a value.
+- **A per-call override for non-Bash tools**, if `allow_tools` and
+  `allow_paths` prove too coarse in practice.
 
 ## Chronicle Improvements
 

@@ -1,0 +1,12 @@
+{
+  "name": "pii-guard",
+  "description": "Refuse tool calls that would send your personal details (account email, git email, phone, address, name) to an outside service: curl User-Agents, query strings, inline scripts, written fetch scripts, web fetches, searches and MCP calls.",
+  "version": "0.1.0",
+  "author": {
+    "name": "The New Guard AI",
+    "url": "https://thenewguard.ai"
+  },
+  "homepage": "https://github.com/thenewguardai/tng-toolbox/tree/main/pii-guard",
+  "repository": "https://github.com/thenewguardai/tng-toolbox",
+  "license": "MIT"
+}

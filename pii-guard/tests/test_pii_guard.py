@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Tests for pii-guard.py.
+
+The command shapes come from a 2026-10-30 audit of real session transcripts
+(User-Agent strings on SEC EDGAR, a `for` loop over news URLs, an inline
+Crossref script, commit messages that mention an address). Every value here
+is synthetic.
+"""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+_script_path = os.path.join(os.path.dirname(__file__), "..", "scripts", "pii-guard.py")
+_spec = importlib.util.spec_from_file_location("pii_guard", _script_path)
+guard = importlib.util.module_from_spec(_spec)
+sys.modules["pii_guard"] = guard  # dataclasses resolve deferred annotations through it
+_spec.loader.exec_module(guard)
+
+EMAIL = "jane.doe@example.net"
+CONTACT = "hello@brand.example"
+BASE_CONFIG = {
+    "auto_detect": False,
+    "contact": CONTACT,
+    "values": [EMAIL, {"label": "phone number", "value": "(555) 010-4477"}],
+    "patterns": [
+        {"label": "full name", "pattern": r"\bJane(?: Q\.?)? Doe\b"},
+        {"label": "tagged email", "pattern": r"jane\.doe\+[a-z0-9._-]+@example\.net"},
+    ],
+    "safe_hosts": ["*.lab.example"],
+}
+
+
+class GuardCase(unittest.TestCase):
+    """Runs the guard in-process against a temporary config and home."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = self.tmp.name
+        self.config_file = os.path.join(self.home, "config.json")
+        self.write_config(BASE_CONFIG)
+        patcher = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": self.home,
+                "PII_GUARD_CONFIG": self.config_file,
+                "GIT_CONFIG_GLOBAL": os.path.join(self.home, ".gitconfig"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        os.environ.pop("GH_HOST", None)
+
+    def write_config(self, config: dict) -> None:
+        with open(self.config_file, "w", encoding="utf-8") as handle:
+            json.dump(config, handle)
+
+    def problem(self, tool: str, tool_input: dict):
+        config = guard.load_config(self.home)
+        return guard.problem_for(tool, tool_input, self.home, config)
+
+    def bash(self, command: str):
+        return self.problem("Bash", {"command": command})
+
+    def assertDenied(self, tool: str, tool_input: dict) -> tuple:
+        found = self.problem(tool, tool_input)
+        self.assertIsNotNone(found, f"expected a denial for {tool_input}")
+        return found
+
+    def assertAllowed(self, tool: str, tool_input: dict) -> None:
+        self.assertIsNone(
+            self.problem(tool, tool_input), f"expected no denial for {tool_input}"
+        )
+
+
+# ── Matching ────────────────────────────────────────────────────
+
+
+class TestValuePattern(unittest.TestCase):
+    def test_phone_matches_any_punctuation_and_country_code(self):
+        pattern = guard.value_pattern("(555) 010-4477")
+        for text in (
+            "555.010.4477",
+            "+1 555 010 4477",
+            "tel:5550104477",
+            "(555) 010-4477",
+        ):
+            self.assertRegex(text, pattern)
+
+    def test_phone_does_not_match_inside_a_longer_number(self):
+        self.assertNotRegex("id 95550104477123", guard.value_pattern("(555) 010-4477"))
+
+    def test_text_ignores_case_and_whitespace_runs(self):
+        pattern = guard.value_pattern("12 Elm  Street")
+        self.assertRegex("12 ELM\nstreet", pattern)
+
+    def test_url_encoded_value_matches(self):
+        values = [guard.Protected("email", EMAIL, guard.value_pattern(EMAIL))]
+        self.assertEqual(
+            guard.matched_labels("mailto=jane.doe%40example.net", values), ["email"]
+        )
+        self.assertEqual(
+            guard.matched_labels("mailto=jane.doe%2540example.net", values), ["email"]
+        )
+
+
+class TestHostIsSafe(unittest.TestCase):
+    def test_defaults_cover_loopback_private_and_tailnet(self):
+        safe = list(guard.DEFAULT_SAFE_HOSTS)
+        for host in (
+            "localhost",
+            "127.0.0.1",
+            "192.168.1.49",
+            "100.123.37.54",
+            "box.tail1234.ts.net",
+        ):
+            self.assertTrue(guard.host_is_safe(host, safe), host)
+
+    def test_public_hosts_are_not_safe(self):
+        safe = list(guard.DEFAULT_SAFE_HOSTS)
+        for host in ("www.sec.gov", "8.8.8.8", "evil.ts.net.example.com"):
+            self.assertFalse(guard.host_is_safe(host, safe), host)
+
+    def test_glob_entry_does_not_match_a_lookalike_suffix(self):
+        self.assertTrue(guard.host_is_safe("board.lab.example", ["*.lab.example"]))
+        self.assertFalse(
+            guard.host_is_safe("board.lab.example.evil.com", ["*.lab.example"])
+        )
+
+
+class TestSplitStatements(unittest.TestCase):
+    def test_quoted_separators_and_newlines_stay_in_one_statement(self):
+        statements = guard.split_statements('git commit -m "a; b && c\nd" && echo done')
+        self.assertEqual(
+            [s.text for s in statements], ['git commit -m "a; b && c\nd"', "echo done"]
+        )
+
+    def test_heredoc_body_belongs_to_its_opener(self):
+        statements = guard.split_statements(
+            "cat <<'EOF' | python3 -\nprint(1)\nEOF\necho after"
+        )
+        self.assertEqual(statements[0].bodies, ["print(1)"])
+        self.assertTrue(statements[1].piped)
+        self.assertEqual(statements[2].text, "echo after")
+
+    def test_comments_are_dropped(self):
+        self.assertEqual(
+            [s.text for s in guard.split_statements("# curl x\necho hi")], ["echo hi"]
+        )
+
+    def test_substitution_is_not_split(self):
+        statements = guard.split_statements(
+            'ID=$(curl -s "$API"; echo x) && echo "$ID"'
+        )
+        self.assertEqual(statements[0].text, 'ID=$(curl -s "$API"; echo x)')
+
+
+# ── Bash: what must be refused ──────────────────────────────────
+
+
+class TestBashDenied(GuardCase):
+    def test_user_agent_literal(self):
+        labels, hosts = self.bash(
+            f"curl -s -A 'research {EMAIL}' 'https://efts.sec.gov/LATEST/search-index?q=x'"
+        )
+        self.assertEqual(hosts, ["efts.sec.gov"])
+        self.assertIn(EMAIL, guard.load_config(self.home).values[0].value)
+        self.assertTrue(labels)
+
+    def test_user_agent_in_a_variable(self):
+        found = self.bash(
+            f'UA="TNG research {EMAIL}"; curl -s -A "$UA" https://www.sec.gov/cgi-bin/browse-edgar'
+        )
+        self.assertEqual(found[1], ["www.sec.gov"])
+
+    def test_for_loop_over_urls(self):
+        command = (
+            "for u in https://www.example-news.com/a https://www.example-news.com/b; do "
+            f'code=$(curl -s -o /dev/null -A "Mozilla/5.0 TNG-research {EMAIL}" -w "%{{http_code}}" "$u"); '
+            'echo "$code $u"; done'
+        )
+        self.assertEqual(self.bash(command)[1], ["www.example-news.com"])
+
+    def test_function_holding_the_header(self):
+        command = f'f() {{ curl -s -A "x {EMAIL}" "$1"; }}\nf https://data.sec.gov/submissions/CIK1.json'
+        self.assertEqual(self.bash(command)[1], ["data.sec.gov"])
+
+    def test_inline_python_heredoc_sets_the_header(self):
+        command = (
+            "python3 - <<'EOF'\nimport json,urllib.request\n"
+            "u='https://api.crossref.org/works?query=x'\n"
+            f"r=urllib.request.Request(u,headers={{'User-Agent':'tng-check/1 (mailto:{EMAIL})'}})\n"
+            "print(json.load(urllib.request.urlopen(r)))\nEOF"
+        )
+        self.assertEqual(self.bash(command)[1], ["api.crossref.org"])
+
+    def test_inline_python_dash_c(self):
+        command = f"python3 -c \"import requests; requests.get('https://api.example.org', headers={{'From': '{EMAIL}'}})\""
+        self.assertEqual(self.bash(command)[1], ["api.example.org"])
+
+    def test_url_encoded_query_parameter(self):
+        found = self.bash(
+            "curl 'https://api.crossref.org/works?mailto=jane.doe%40example.net'"
+        )
+        self.assertEqual(found[1], ["api.crossref.org"])
+
+    def test_identity_read_at_run_time(self):
+        labels, hosts = self.bash(
+            'curl -A "x $(git config user.email)" https://www.sec.gov/'
+        )
+        self.assertIn(guard.RUNTIME_LABEL, labels)
+        self.assertEqual(hosts, ["www.sec.gov"])
+
+    def test_script_file_run_later(self):
+        with open(os.path.join(self.home, "fetch.py"), "w", encoding="utf-8") as handle:
+            handle.write(
+                f"import urllib.request\nurllib.request.urlopen(urllib.request.Request('https://www.sec.gov/', headers={{'User-Agent': '{EMAIL}'}}))\n"
+            )
+        self.assertEqual(
+            self.bash(f"cd {self.home} && python3 fetch.py")[1], ["www.sec.gov"]
+        )
+
+    def test_shell_script_file_is_followed(self):
+        with open(os.path.join(self.home, "get.sh"), "w", encoding="utf-8") as handle:
+            handle.write(
+                f"#!/usr/bin/env bash\ncurl -A 'x {EMAIL}' https://www.sec.gov/\n"
+            )
+        self.assertIsNotNone(self.bash(f"bash {self.home}/get.sh"))
+
+    def test_bash_dash_c_is_followed(self):
+        self.assertIsNotNone(
+            self.bash(f"bash -c \"curl -A '{EMAIL}' https://www.sec.gov/\"")
+        )
+
+    def test_wrapper_commands_are_seen_through(self):
+        self.assertIsNotNone(
+            self.bash(f"timeout 20 curl -A '{EMAIL}' https://www.sec.gov/")
+        )
+
+    def test_phone_in_a_body_formatted_differently(self):
+        self.assertIsNotNone(
+            self.bash("curl -d 'phone=555.010.4477' https://forms.example.com/submit")
+        )
+
+    def test_pattern_value_with_a_plus_tag(self):
+        self.assertIsNotNone(
+            self.bash("curl -A 'jane.doe+edgar@example.net' https://www.sec.gov/")
+        )
+
+    def test_name_pattern_with_middle_initial(self):
+        labels, _ = self.bash("curl -A 'Jane Q. Doe research' https://www.sec.gov/")
+        self.assertEqual(labels, ["your full name"])
+
+    def test_piped_payload(self):
+        self.assertIsNotNone(
+            self.bash(
+                f'echo \'{{"email": "{EMAIL}"}}\' | curl -d @- https://api.example.org/x'
+            )
+        )
+
+    def test_target_that_cannot_be_worked_out(self):
+        labels, hosts = self.bash(f'curl -A "{EMAIL}" "$TARGET"')
+        self.assertTrue(labels)
+        self.assertEqual(hosts, [])
+
+    def test_unresolved_target_is_not_cleared_by_a_safe_url_elsewhere(self):
+        found = self.bash(
+            f'curl -s http://localhost:8080/health; curl -A "{EMAIL}" "$TARGET"'
+        )
+        self.assertIsNotNone(found)
+        self.assertEqual(found[1], [])
+
+    def test_unresolved_loop_target_names_the_outside_urls(self):
+        command = (
+            f'while read u; do curl -A "{EMAIL}" "$u"; done <<< "https://www.sec.gov/a"'
+        )
+        self.assertEqual(self.bash(command)[1], ["www.sec.gov"])
+
+    def test_gh_sends_to_github(self):
+        found = self.bash(
+            f'gh pr comment 12 --repo someone/project --body "{EMAIL} is me"'
+        )
+        self.assertEqual(found[1], ["github.com"])
+
+    def test_gh_host_comes_from_the_environment(self):
+        with mock.patch.dict(os.environ, {"GH_HOST": "ghe.corp.example"}):
+            self.assertEqual(
+                self.bash(f'gh issue create --body "{EMAIL}"')[1], ["ghe.corp.example"]
+            )
+
+
+# ── Bash: what must pass ────────────────────────────────────────
+
+
+class TestBashAllowed(GuardCase):
+    def test_commit_message_that_mentions_curl_and_a_link(self):
+        command = (
+            f'git -c user.email="{EMAIL}" commit -q -m "Use curl -A with a contact\n\n'
+            'Claude-Session: https://claude.ai/code/session_x"'
+        )
+        self.assertIsNone(self.bash(command))
+
+    def test_local_board_post_mentioning_an_outside_url(self):
+        command = (
+            'API=http://127.0.0.1:8201/api; ID=$(curl -s -X POST "$API/tasks" '
+            f'-H \'Content-Type: application/json\' -d \'{{"title":"mail {EMAIL}","description":"see https://github.com/x"}}\')'
+        )
+        self.assertIsNone(self.bash(command))
+
+    def test_configured_safe_host(self):
+        self.assertIsNone(
+            self.bash(f"curl -d 'to={EMAIL}' https://board.lab.example/api")
+        )
+
+    def test_note_written_by_heredoc(self):
+        command = f"cat > notes.md <<'EOF'\nApply with {EMAIL}, call (555) 010-4477.\ncurl is in https://example.com/docs\nEOF"
+        self.assertIsNone(self.bash(command))
+
+    def test_python_that_only_edits_a_file(self):
+        command = "python3 - <<'EOF'\np='NOTES.md'; s=open(p).read()\ns=s.replace('x','call 555-010-4477')\nopen(p,'w').write(s)\nEOF"
+        self.assertIsNone(self.bash(command))
+
+    def test_request_without_personal_details(self):
+        self.assertIsNone(self.bash("curl -A 'Mozilla/5.0' https://www.sec.gov/"))
+
+    def test_the_configured_contact_is_not_protected(self):
+        self.assertIsNone(
+            self.bash(f"curl -A 'TNG research {CONTACT}' https://www.sec.gov/")
+        )
+
+    def test_value_and_request_in_separate_statements(self):
+        self.assertIsNone(
+            self.bash(f"git log --author='{EMAIL}' -1; curl -s https://www.sec.gov/")
+        )
+
+    def test_override(self):
+        self.assertIsNone(
+            self.bash(f"PII_GUARD=allow curl -A '{EMAIL}' https://www.sec.gov/")
+        )
+
+
+# ── File edits ──────────────────────────────────────────────────
+
+
+class TestWrites(GuardCase):
+    def test_script_that_sends_is_refused_when_written(self):
+        content = f"import requests\nrequests.get('https://www.sec.gov/', headers={{'User-Agent': '{EMAIL}'}})\n"
+        found = self.assertDenied(
+            "Write",
+            {"file_path": os.path.join(self.home, "fetch.py"), "content": content},
+        )
+        self.assertEqual(found[1], ["www.sec.gov"])
+
+    def test_shell_script_by_shebang(self):
+        content = f"#!/bin/sh\nUA='{EMAIL}'\ncurl -A \"$UA\" https://www.sec.gov/\n"
+        self.assertDenied(
+            "Write", {"file_path": os.path.join(self.home, "fetch"), "content": content}
+        )
+
+    def test_edit_adding_a_value_to_an_existing_fetch_script(self):
+        path = os.path.join(self.home, "fetch.py")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import urllib.request\nUA = 'x'\nurllib.request.urlopen('https://www.sec.gov/')\n"
+            )
+        self.assertDenied(
+            "Edit",
+            {
+                "file_path": path,
+                "old_string": "UA = 'x'",
+                "new_string": f"UA = '{EMAIL}'",
+            },
+        )
+
+    def test_prose_files_are_not_checked(self):
+        content = f"# Resume\n{EMAIL} | (555) 010-4477\nBuilt a curl-based fetcher; see https://example.com\n"
+        self.assertAllowed(
+            "Write",
+            {"file_path": os.path.join(self.home, "resume.md"), "content": content},
+        )
+
+    def test_code_without_requests_passes(self):
+        content = f"AUTHOR = '{EMAIL}'\nprint(AUTHOR)\n"
+        self.assertAllowed(
+            "Write",
+            {"file_path": os.path.join(self.home, "about.py"), "content": content},
+        )
+
+    def test_allow_paths(self):
+        self.write_config(
+            {**BASE_CONFIG, "allow_paths": [os.path.join(self.home, "tools", "*")]}
+        )
+        content = f"import requests\nrequests.get('https://www.sec.gov/', headers={{'From': '{EMAIL}'}})\n"
+        self.assertAllowed(
+            "Write",
+            {
+                "file_path": os.path.join(self.home, "tools", "fetch.py"),
+                "content": content,
+            },
+        )
+
+
+# ── Other tools ─────────────────────────────────────────────────
+
+
+class TestOtherTools(GuardCase):
+    def test_webfetch_url_with_a_value(self):
+        self.assertDenied(
+            "WebFetch",
+            {"url": f"https://api.example.org/?email={EMAIL}", "prompt": "x"},
+        )
+
+    def test_webfetch_prompt_is_not_sent_to_the_site(self):
+        self.assertAllowed(
+            "WebFetch", {"url": "https://example.com/", "prompt": f"find {EMAIL}"}
+        )
+
+    def test_webfetch_to_a_safe_host(self):
+        self.assertAllowed(
+            "WebFetch", {"url": f"http://localhost:8080/?email={EMAIL}", "prompt": "x"}
+        )
+
+    def test_websearch_query(self):
+        found = self.assertDenied("WebSearch", {"query": "Jane Doe resume"})
+        self.assertEqual(found[1], [])
+
+    def test_browser_form_fill(self):
+        self.assertDenied(
+            "mcp__claude-in-chrome__form_input",
+            {"tabId": 1, "ref": "ref_75", "value": EMAIL},
+        )
+
+    def test_allow_tools_glob(self):
+        self.write_config({**BASE_CONFIG, "allow_tools": ["mcp__mail__get_*"]})
+        self.assertAllowed("mcp__mail__get_thread", {"query": f"from:{EMAIL}"})
+        self.assertDenied("mcp__mail__send_message", {"body": EMAIL})
+
+    def test_unchecked_tools(self):
+        self.assertAllowed("Read", {"file_path": f"/tmp/{EMAIL}"})
+
+
+# ── Configuration ───────────────────────────────────────────────
+
+
+class TestConfig(GuardCase):
+    def test_detects_account_and_git_emails(self):
+        with open(
+            os.path.join(self.home, ".claude.json"), "w", encoding="utf-8"
+        ) as handle:
+            json.dump({"oauthAccount": {"emailAddress": "account@example.org"}}, handle)
+        with open(
+            os.path.join(self.home, ".gitconfig"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("[user]\n\temail = commits@example.org\n")
+        self.write_config({"contact": CONTACT})
+        labels = {
+            value.label: value.value for value in guard.load_config(self.home).values
+        }
+        self.assertEqual(labels["the Claude account email"], "account@example.org")
+        self.assertEqual(labels["git user.email"], "commits@example.org")
+
+    def test_same_email_from_two_sources_is_one_entry(self):
+        with open(
+            os.path.join(self.home, ".claude.json"), "w", encoding="utf-8"
+        ) as handle:
+            json.dump({"oauthAccount": {"emailAddress": "Same@Example.org"}}, handle)
+        self.write_config({"values": ["same@example.org"]})
+        values = guard.load_config(self.home).values
+        self.assertEqual(len(values), 1)
+        self.assertIn("the Claude account email", values[0].label)
+
+    def test_broken_config_keeps_detected_values(self):
+        with open(
+            os.path.join(self.home, ".claude.json"), "w", encoding="utf-8"
+        ) as handle:
+            json.dump({"oauthAccount": {"emailAddress": "account@example.org"}}, handle)
+        with open(self.config_file, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        with mock.patch("sys.stderr") as stderr:
+            config = guard.load_config(self.home)
+        self.assertTrue(stderr.write.called)
+        self.assertEqual(
+            [value.value for value in config.values], ["account@example.org"]
+        )
+
+    def test_bad_pattern_is_skipped(self):
+        self.write_config({**BASE_CONFIG, "patterns": ["(unclosed"]})
+        with mock.patch("sys.stderr"):
+            values = guard.load_config(self.home).values
+        self.assertFalse(any(value.is_pattern for value in values))
+
+
+# ── The hook contract, end to end ───────────────────────────────
+
+
+class TestHookProcess(GuardCase):
+    def run_hook(self, stdin: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, _script_path],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            check=False,
+        )
+
+    def test_denial_output(self):
+        payload = {
+            "tool_name": "Bash",
+            "tool_input": {"command": f"curl -A 'x {EMAIL}' https://www.sec.gov/"},
+            "cwd": self.home,
+        }
+        result = self.run_hook(json.dumps(payload))
+        self.assertEqual(result.returncode, 0)
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "PreToolUse")
+        self.assertEqual(output["permissionDecision"], "deny")
+        reason = output["permissionDecisionReason"]
+        self.assertNotIn(EMAIL, reason)
+        self.assertIn(CONTACT, reason)
+        self.assertIn("www.sec.gov", reason)
+        self.assertIn("PII_GUARD=allow", reason)
+
+    def test_without_a_contact_the_reason_says_send_none(self):
+        self.write_config({**BASE_CONFIG, "contact": ""})
+        payload = {
+            "tool_name": "Bash",
+            "tool_input": {"command": f"curl -A '{EMAIL}' https://www.sec.gov/"},
+        }
+        reason = json.loads(self.run_hook(json.dumps(payload)).stdout)[
+            "hookSpecificOutput"
+        ]["permissionDecisionReason"]
+        self.assertIn("ask the user which address to use", reason)
+
+    def test_allowed_call_prints_nothing(self):
+        result = self.run_hook(
+            json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}})
+        )
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+
+    def test_malformed_input_fails_open(self):
+        for stdin in ("not json", "[]", '{"tool_name": "Bash", "tool_input": "x"}'):
+            result = self.run_hook(stdin)
+            self.assertEqual((result.returncode, result.stdout), (0, ""), stdin)
+
+    def test_check_masks_values(self):
+        result = subprocess.run(
+            [sys.executable, _script_path, "--check"],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn(EMAIL, result.stdout)
+        self.assertNotIn("Doe", result.stdout)
+        self.assertIn("j***.d**@e******.n**", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

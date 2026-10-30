@@ -18,6 +18,12 @@
       "description": "Delegate work to GitHub Copilot CLI from Claude Code — read-only review/plan slash commands and async task delegation with job management",
       "source": "./copilot-plugin-cc",
       "strict": true
+    },
+    {
+      "name": "pii-guard",
+      "description": "Refuse tool calls that would send your personal details to an outside service: User-Agent strings, query parameters, inline and written scripts, web fetches, searches and MCP calls",
+      "source": "./pii-guard",
+      "strict": true
     }
   ]
 }

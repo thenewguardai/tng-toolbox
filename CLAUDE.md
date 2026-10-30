@@ -9,6 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Currently shipping:
 - **chronicle** — git-notes provenance for AI conversations on commits
 - **copilot** — delegate work to GitHub Copilot CLI; review/adversarial-review/plan/rescue with `--wait`/`--background`, session continuity (`--continue`/`--resume`/`--name`), `--effort`, fine-grained tool permissions, rescue subagent, opt-in Stop review gate. Surface mirrors openai/codex-plugin-cc.
+- **pii-guard**: PreToolUse hook that refuses tool calls sending the user's personal details (account email, git email, configured values and patterns) to hosts outside a safe list
 
 Design-only (no implementation yet): **scope-guard** — see `scope-guard/DESIGN.md` and the queue in `ROADMAP.md`.
 
@@ -31,6 +32,16 @@ bash chronicle/tests/test_chronicle_sh.bash
 ```
 
 Integration tests require `git`, `jq`, and `python3` on PATH.
+
+### pii-guard
+
+```bash
+# Python unit tests (unittest; in-process cases plus the hook contract end to end)
+python3 -m unittest pii-guard/tests/test_pii_guard.py -v
+```
+
+Tests use synthetic values only. Never put a real person's details in a test,
+fixture or example: this repo is public.
 
 ### copilot-plugin-cc
 
@@ -104,6 +115,28 @@ The verdict scan is intentionally **forgiving** — it finds the first line star
 - **Classic PATs (`ghp_...`) are rejected** by Copilot CLI auth. Only fine-grained PATs (`github_pat_...`) with the *Copilot Requests* permission, or OAuth tokens, work. Don't use `ghp_...` as an example token anywhere.
 - **`-s` / `--silent`** is the documented best practice for `-p` invocations that pipe output. Sync read-only commands (`review`, `adversarial-review`, `plan`) auto-add it; `rescue` does NOT (we want full transcript in the log).
 - **Tool-permission patterns are richer than a comma list**: `shell(git:*)`, `read(.env)`, `write(src/*.ts)`, `url(github.com)`, `ServerName(tool)`. The companion forwards the whole pattern verbatim via `--allow-tool=<pattern>`.
+
+### pii-guard: statements, not substrings
+
+`scripts/pii-guard.py` must not go back to "value anywhere plus URL anywhere".
+A replay of real transcripts showed that rule refusing commit messages with a
+claude.ai session link, local board posts whose JSON mentions github.com, and
+markdown notes that say "curl". The rule is per statement: only a statement
+that makes a request (network tool, `gh`, wrapping function, interpreter whose
+code calls an HTTP library) is checked, against its own targets.
+
+- **An unresolved target is never safe.** `curl "$TARGET"` with an unknown
+  variable is refused even if a safe URL appears elsewhere in the command;
+  other URLs only make the reason more specific.
+- **`gh` targets one host** (`$GH_HOST` or github.com). URLs in `--body` text
+  are content, not targets.
+- **The deny reason never contains the value.** Transcripts are stored and
+  sometimes published (chronicle notes), so the reason names the label only.
+- **Detected values survive a broken config.** A config that fails to parse
+  is reported and ignored; the account and git emails stay protected.
+- **The guard flags its own source.** The script and tests contain
+  `emailAddress` and `urllib` as text, so with the hook enabled, edits to them
+  need an `allow_paths` entry.
 
 ### Chronicle's hook triggering
 
