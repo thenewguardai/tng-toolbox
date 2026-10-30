@@ -818,6 +818,12 @@ def parse_arguments(
             # unknown `--name` stays a positional target.
             if name in long_values:
                 options.append(("--" + name, inline if has_inline else next(words, "")))
+            elif program != "curl" and any(
+                known.startswith(name) for known in long_values
+            ):
+                # A shortened value option (`--input` for `--input-file`): its
+                # value could be anything, so the request is unresolved.
+                options.append(("--unresolved", ""))
             elif has_inline and program != "curl":
                 # An unknown `--name=value` could be anything; curl rejects
                 # the `=` form outright, so only other programs get here.

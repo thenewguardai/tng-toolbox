@@ -395,6 +395,11 @@ class TestBashDenied(GuardCase):
         command = f"cd {self.home} && wget --input urls.txt --header 'From: {EMAIL}' http://localhost/"
         self.assertIsNotNone(self.bash(command))
 
+    def test_wget_shortened_value_option_before_a_safe_looking_word(self):
+        # `--input localhost` reads URLs from a file named localhost.
+        command = f"wget --input localhost --header 'From: {EMAIL}'"
+        self.assertIsNotNone(self.bash(command))
+
     def test_wget_unknown_inline_option_is_unresolved(self):
         self.assertIsNotNone(
             self.bash(f"wget --frob=x --header 'From: {EMAIL}' http://localhost/")

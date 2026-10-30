@@ -31,7 +31,8 @@ send it" instruction was in the context.
   does; unknown commands unresolved), wget's `-i` file and curl's `-K`
   config as always unresolved (either can change between the check and the
   run), long options never expanded from a prefix (an unknown `--name=value`
-  is unresolved and the word after an unknown `--name` stays a target), and
+  is unresolved, a shortened wget or httpie value option is unresolved, and
+  the word after any other unknown `--name` stays a target), and
   any option value that is a URL as a target. MCP calls are cleared only by a safe top-level
   `url` with no other unsafe URL and no recipient or endpoint field, and
   `allow_paths` matches the resolved path.
