@@ -27,7 +27,7 @@ It works with no configuration: your Claude account email and your
 script to see what it loaded (values are masked):
 
 ```bash
-python3 ~/.claude/plugins/cache/tng-toolbox/pii-guard/*/scripts/pii-guard.py --check
+python3 "$(ls -d ~/.claude/plugins/cache/tng-toolbox/pii-guard/*/ | tail -1)scripts/pii-guard.py" --check
 ```
 
 ## Configure
