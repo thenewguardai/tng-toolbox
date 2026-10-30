@@ -29,10 +29,12 @@ command that runs one, or an interpreter (`python3 -c`, `python3 - <<EOF`,
 is refused when it, its heredoc, the command piped into it, or a shell
 variable or function it uses holds a protected value or reads one at run
 time (`$(git config user.email)`), and its target is not a safe host. Targets
-come from the statement's URL arguments with variables and `for` loop values
-expanded; a request whose target cannot be worked out (`curl "$1"`, `gh`
-without a URL, an inline script that builds its URL) counts as unsafe, except
-that `gh` targets `$GH_HOST` or github.com. A commit message, an `echo` or a
+come from the statement's arguments with variables and `for` loop values
+expanded: URLs, bare hosts (`sec.gov/x`), and where the request really goes
+(`-x`/`--proxy`, `--resolve`, `--connect-to`, `*_proxy` variables). A request
+with any target that cannot be worked out (`curl "$1"`, an unknown argument,
+an inline script that builds its URL) counts as unsafe; `gh` targets
+`$GH_HOST` or github.com. A commit message, an `echo` or a
 file write that merely mentions curl and an address is not a request.
 `bash -c`, `eval`, `ssh host '...'` and `bash script.sh` are followed into.
 
@@ -44,8 +46,9 @@ Other tools:
   a later command runs it. Prose, notes and data files are not checked.
 - WebFetch: the URL, unless its host is safe. WebSearch: the query.
 - Any `mcp__*` tool: its whole input, unless the tool matches `allow_tools`
-  or every URL host in the input is safe. A browser form fill carries no URL,
-  so it is refused unless its tool is allowed.
+  or its top-level `url` (a browser navigate) is a safe host. A URL elsewhere
+  in the input is content and clears nothing. A browser form fill carries no
+  URL, so it is refused unless its tool is allowed.
 
 The deny reason names the kind of value (never the value itself, so the
 transcript does not gain another copy) and says what to send instead: the
@@ -198,8 +201,6 @@ VALUE_OPTIONS = {
     "--write-out",
     "-T",
     "--upload-file",
-    "-x",
-    "--proxy",
     "--connect-timeout",
     "-m",
     "--max-time",
@@ -208,7 +209,6 @@ VALUE_OPTIONS = {
     "--range",
     "-K",
     "--config",
-    "--resolve",
     "-O",
     "-U",
     "--post-data",
@@ -224,7 +224,56 @@ VALUE_OPTIONS = {
     "--cert",
     "--key",
     "-E",
+    "--retry-delay",
+    "--retry-max-time",
+    "--limit-rate",
+    "--max-filesize",
+    "--keepalive-time",
+    "--expect100-timeout",
+    "--speed-limit",
+    "--speed-time",
+    "-Y",
+    "-y",
+    "-C",
+    "--continue-at",
+    "--interface",
+    "--local-port",
+    "--oauth2-bearer",
+    "--aws-sigv4",
+    "--variable",
+    "--url-query",
+    "--data-ascii",
+    "--header-file",
+    "--post-file",
+    "--timeout",
+    "--wait",
+    "-a",
+    "--append-output",
+    "--max-redirs",
 }
+
+# Options whose value says where the request really goes.
+ROUTING_OPTIONS = {
+    "-x",
+    "--proxy",
+    "--preproxy",
+    "--socks4",
+    "--socks4a",
+    "--socks5",
+    "--socks5-hostname",
+    "--doh-url",
+    "--url",
+    "--connect-to",
+    "--resolve",
+}
+# Short curl/wget options that take a value, so `-sA "UA"` skips the "UA".
+SHORT_VALUE_FLAGS = set("dHAFebcouXwTmrKOUPtDECYya")
+HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+PROXY_VARIABLE = re.compile(r"^(?:https?|all|ftp)_proxy$", re.IGNORECASE)
+REDIRECTION = re.compile(r"^\d*(?:>>?|<|&>|>&)")
+HOST_ARGUMENT = re.compile(
+    r"^\[?([A-Za-z0-9.-]+|[0-9A-Fa-f:]+)\]?(?::\d+)?(?:[/?#]\S*)?$"
+)
 
 URL = re.compile(r"https?://[^\s'\"<>`\\)*\]$]+", re.IGNORECASE)
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
@@ -642,6 +691,9 @@ def substitutions(text: str) -> list[str]:
 
 
 def shell_words(text: str) -> list[str]:
+    # Bash drops backslash-newline before splitting; shlex would keep the
+    # newline as a word of its own, which then looks like an unknown target.
+    text = text.replace("\\\n", " ")
     try:
         return shlex.split(text, comments=False)
     except ValueError:
@@ -714,6 +766,31 @@ def is_shell_program(path: str, text: str) -> bool:
     )
 
 
+def bare_host(word: str) -> list[str]:
+    """The host of a scheme-less target such as `sec.gov/x` or
+    `127.0.0.1:8080`; nothing for a word that is not one."""
+    match = HOST_ARGUMENT.match(word)
+    if not match:
+        return []
+    host = match.group(1)
+    if "." in host or ":" in host or host == "localhost":
+        return [host.rstrip(".")]
+    return []
+
+
+def routing_hosts(option: str, value: str) -> list[str]:
+    """Hosts named by a proxy, `--resolve host:port:addr` or
+    `--connect-to host:port:target:port` value."""
+    if option == "--resolve":
+        parts = value.split(":", 2)
+        addresses = parts[2].split(",") if len(parts) == 3 else []
+        return [a.strip("[]") for a in addresses if a.strip("[]")]
+    if option == "--connect-to":
+        parts = value.split(":")
+        return [parts[2].strip("[]")] if len(parts) >= 3 and parts[2] else []
+    return url_hosts(value) or url_hosts("http://" + value.split("://")[-1])
+
+
 class ShellScan:
     """Walks one Bash command and collects the requests that would send a
     protected value somewhere unsafe."""
@@ -738,6 +815,10 @@ class ShellScan:
 
     def scan(self, command: str, depth: int = 0) -> None:
         if depth > MAX_DEPTH:
+            # Too deep to follow: refuse rather than wave a value through.
+            labels = self.labels_in(command)
+            if labels:
+                self.findings.append((labels, []))
             return
         command, functions = function_definitions(command)
         statements = split_statements(command)
@@ -830,29 +911,61 @@ class ShellScan:
         return results
 
     def targets(self, args: list[str]) -> tuple[list[str], bool]:
-        """(hosts named by the URL arguments, whether some argument looked
-        like a target that could not be resolved)."""
+        """(hosts the request goes to, whether some target could not be
+        worked out). Every positional argument counts: one that is neither a
+        URL nor a bare host makes the request unresolved. Proxy, `--resolve`
+        and `--connect-to` values and `*_proxy` variables are targets too."""
         hosts: list[str] = []
         unresolved = False
-        skip_next = False
-        for word in args:
-            if skip_next:
-                skip_next = False
+        for name, values in self.assigned.items():
+            if PROXY_VARIABLE.match(name):
+                for value in values:
+                    hosts += routing_hosts("--proxy", value)
+        words = iter(args)
+        for word in words:
+            option, has_inline, inline = word.partition("=")
+            if (
+                word.startswith("--")
+                and option in ROUTING_OPTIONS
+                or word in ROUTING_OPTIONS
+            ):
+                value = inline if has_inline else next(words, "")
+                for expanded in self.expand(value):
+                    found = routing_hosts(option, expanded)
+                    hosts += found
+                    unresolved = unresolved or not found
                 continue
-            if word in VALUE_OPTIONS:
-                skip_next = True
+            if word in VALUE_OPTIONS or word in (
+                ">",
+                ">>",
+                "<",
+                "&>",
+                "2>",
+                "1>",
+                "2>>",
+            ):
+                next(words, None)
+                continue
+            if REDIRECTION.match(word):
+                continue
+            if word.startswith("-"):
+                if not word.startswith("--") and len(word) > 2:
+                    if word[-1] == "x":
+                        for expanded in self.expand(next(words, "")):
+                            hosts += routing_hosts("--proxy", expanded)
+                    elif word[-1] in SHORT_VALUE_FLAGS:
+                        next(words, None)
                 continue
             if (
-                word.startswith("-")
+                word in HTTP_METHODS
                 or "=" in word.split("/", 1)[0]
                 and "://" not in word
             ):
                 continue
             for expanded in self.expand(word):
-                found = url_hosts(expanded)
+                found = url_hosts(expanded) or bare_host(expanded)
                 hosts += found
-                if not found and "$" in expanded:
-                    unresolved = True
+                unresolved = unresolved or not found
         return unique(hosts), unresolved
 
     def report(self, labels: list[str], hosts: list[str], unresolved: bool) -> None:
@@ -1021,12 +1134,14 @@ def write_problem(
     file, so adding an address to an existing fetch script is caught."""
     path = tool_input.get("file_path") or tool_input.get("notebook_path")
     path = (
-        os.path.join(cwd, os.path.expanduser(path))
+        os.path.realpath(os.path.join(cwd, os.path.expanduser(path)))
         if isinstance(path, str) and path
         else ""
     )
+    # realpath first, so `allowed/../elsewhere.py` cannot borrow an allowance.
     if path and any(
-        fnmatch.fnmatchcase(path, pattern) for pattern in config.allow_paths
+        fnmatch.fnmatchcase(path, os.path.normpath(pattern))
+        for pattern in config.allow_paths
     ):
         return None
     new_text = written_text(tool_input)
@@ -1086,12 +1201,26 @@ def problem_for(
             else None
         )
     if tool.startswith("mcp__"):
-        if any(fnmatch.fnmatchcase(tool, pattern) for pattern in config.allow_tools):
-            return None
-        return input_problem(
-            json.dumps(tool_input, ensure_ascii=False), config, always_external=False
-        )
+        return mcp_problem(tool, tool_input, config)
     return None
+
+
+def mcp_problem(
+    tool: str, tool_input: dict[str, object], config: Config
+) -> Finding | None:
+    """Only a top-level `url` (a browser navigate) can clear an MCP call; a URL
+    elsewhere in the input is content, so it cannot vouch for the call."""
+    if any(fnmatch.fnmatchcase(tool, pattern) for pattern in config.allow_tools):
+        return None
+    labels = matched_labels(json.dumps(tool_input, ensure_ascii=False), config.values)
+    if not labels:
+        return None
+    url = tool_input.get("url")
+    hosts = url_hosts(url) if isinstance(url, str) else []
+    if not hosts:
+        return labels, []
+    unsafe = [host for host in hosts if not host_is_safe(host, config.safe_hosts)]
+    return (labels, unsafe) if unsafe else None
 
 
 # ── Output ──────────────────────────────────────────────────────

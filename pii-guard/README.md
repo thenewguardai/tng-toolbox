@@ -86,9 +86,12 @@ and heredocs. Only a statement that makes a request is checked:
 That statement is refused when it, its heredoc, the command piped into it, or
 a shell variable or function it uses holds a protected value, or reads one at
 run time (`$(git config user.email)`, `git log --format=%ae`), and its target
-is not a safe host. Targets come from the URL arguments with variables and
-`for` loop values filled in. A target that cannot be worked out (`curl "$1"`,
-an inline script that builds its URL) counts as unsafe. `bash -c`, `eval`,
+is not a safe host. Targets come from the arguments with variables and `for`
+loop values filled in: URLs, bare hosts (`sec.gov/x`), and anything that
+reroutes the request (`-x`/`--proxy`, `--resolve`, `--connect-to`,
+`https_proxy=`). A request with any target that cannot be worked out
+(`curl "$1"`, an argument that is neither a URL nor a host, an inline script
+that builds its URL) counts as unsafe, even when another target is safe. `bash -c`, `eval`,
 `ssh host '...'` and `bash script.sh` are followed into.
 
 A commit message, an `echo`, or a heredoc written to a notes file that merely
@@ -101,8 +104,10 @@ later command runs it. Prose, notes and data files are not checked: a resume
 full of your phone number is fine.
 
 **WebFetch** (the URL; the prompt never reaches the site), **WebSearch** (the
-query), and **every `mcp__*` tool** (its whole input, unless every URL in it
-is safe or the tool is in `allow_tools`). A browser form fill carries no URL,
+query), and **every `mcp__*` tool** (its whole input, unless the tool is in
+`allow_tools` or its top-level `url`, as in a browser navigate, is a safe
+host; a URL elsewhere in the input, such as a link in an email body, clears
+nothing). A browser form fill carries no URL,
 so it is refused unless the tool is allowed.
 
 ## When it refuses

@@ -126,8 +126,13 @@ that makes a request (network tool, `gh`, wrapping function, interpreter whose
 code calls an HTTP library) is checked, against its own targets.
 
 - **An unresolved target is never safe.** `curl "$TARGET"` with an unknown
-  variable is refused even if a safe URL appears elsewhere in the command;
-  other URLs only make the reason more specific.
+  variable, or any argument that is neither a URL nor a bare host, is refused
+  even if a safe URL appears elsewhere in the command; other URLs only make
+  the reason more specific. Rerouting options (`-x`, `--resolve`,
+  `--connect-to`, `*_proxy=`) are targets, not skipped values. Hitting the
+  follow-depth limit fails closed.
+- **Only a top-level `url` clears an MCP call.** A link inside an email body
+  or a document is content and must not vouch for the call.
 - **`gh` targets one host** (`$GH_HOST` or github.com). URLs in `--body` text
   are content, not targets.
 - **The deny reason never contains the value.** Transcripts are stored and

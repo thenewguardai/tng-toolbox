@@ -21,6 +21,11 @@ send it" instruction was in the context.
   functions, pipes, heredocs, `for` loop targets, `bash -c`, `eval` and `ssh`
   are followed. Commit messages and notes that mention curl next to an
   address pass.
+- Targets include bare hosts and rerouting (`-x`/`--proxy`, `--resolve`,
+  `--connect-to`, `*_proxy=`); any target that cannot be worked out makes the
+  request unsafe, a safe URL elsewhere never clears it, and nesting past the
+  follow limit fails closed. MCP calls are cleared only by a safe top-level
+  `url`, and `allow_paths` matches the resolved path.
 - Code files are checked when written, so a fetch script is refused before
   it ever runs. WebFetch URLs, WebSearch queries and every MCP tool input are
   checked too.
