@@ -253,8 +253,6 @@ WGET_HARMLESS_COMMANDS = word_set(
 )
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 HTTPIE_TOOLS = {"http", "https", "xh", "xhs", "httpie"}
-# Programs whose parser accepts a unique prefix of a long option.
-ABBREVIATING_PROGRAMS = HTTPIE_TOOLS | {"wget"}
 # httpie request items after the URL: `key=value`, `key:=json`, `Header:value`,
 # `key==param`, `field@file`.
 HTTPIE_ITEM = re.compile(r"^[^/:=@\s]+(?:==|:=@|:=|=@|=|:|@)")
@@ -814,9 +812,10 @@ def parse_arguments(
         short_values, long_values = table
         if word.startswith("--"):
             name, has_inline, inline = word[2:].partition("=")
-            if name not in long_values and program in ABBREVIATING_PROGRAMS:
-                matches = [known for known in long_values if known.startswith(name)]
-                name = matches[0] if len(matches) == 1 else name
+            # wget and httpie accept a unique prefix of a long option. Prefixes
+            # are not expanded (that needs every flag, not just these tables):
+            # an unknown `--name=value` is unresolved, and the word after an
+            # unknown `--name` stays a positional target.
             if name in long_values:
                 options.append(("--" + name, inline if has_inline else next(words, "")))
             elif has_inline and program != "curl":
@@ -973,7 +972,7 @@ class ShellScan:
         """(hosts the request goes to, whether some target could not be
         worked out). Every positional argument counts, and one that is
         neither a URL nor a bare host makes the request unresolved. Proxies,
-        `--resolve`, `--connect-to`, wget's `-e http_proxy=` and `-i` file,
+        `--resolve`, `--connect-to`, wget's `-e http_proxy=`, wget's `-i` file (always unresolved),
         `*_proxy` variables, and any option value that is itself a URL count
         too."""
         hosts: list[str] = []
@@ -1012,7 +1011,7 @@ class ShellScan:
                 elif command not in WGET_HARMLESS_COMMANDS:
                     unresolved = True
             elif name == "--input-file":
-                unresolved = unresolved or not self.input_file_hosts(value, hosts)
+                unresolved = True  # the file can change between this check and the run
             elif URL_LIKE.match(value):
                 add(value)
         if program in HTTPIE_TOOLS:
@@ -1032,23 +1031,6 @@ class ShellScan:
             for word in positionals:
                 add(word)
         return unique(hosts), unresolved
-
-    def input_file_hosts(self, value: str, hosts: list[str]) -> bool:
-        """Add the hosts listed in a wget `-i` file. False (unresolved) for
-        stdin, a file the same command could write first, or any line that
-        is not a URL or host."""
-        if value in ("", "-") or self.root.count(value) > 1:
-            return False
-        listed = read_file(os.path.join(self.cwd, os.path.expanduser(value)))
-        lines = [line.strip() for line in listed.splitlines() if line.strip()]
-        if not lines:
-            return False
-        for line in lines:
-            found = url_hosts(line) or bare_host(line)
-            if not found:
-                return False
-            hosts.extend(found)
-        return True
 
     def report(self, labels: list[str], hosts: list[str], unresolved: bool) -> None:
         """Record a request carrying `labels`. A target that could not be

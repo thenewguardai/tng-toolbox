@@ -28,10 +28,11 @@ send it" instruction was in the context.
   tables taken from `curl --help all` (8.18.0) and `wget --help` (1.25.0),
   short clusters as getopt reads them, httpie's `[METHOD] URL [ITEM...]` by
   its own method rule, wget's `-e` commands (proxy names normalised as wget
-  does; unknown commands unresolved), wget's `-i` file (unresolved unless
-  every line is a safe URL and nothing else in the command names the file),
-  long-option prefixes for wget and httpie, curl's `-K` config as unresolved,
-  and any option value that is a URL as a target. MCP calls are cleared only by a safe top-level
+  does; unknown commands unresolved), wget's `-i` file and curl's `-K`
+  config as always unresolved (either can change between the check and the
+  run), long options never expanded from a prefix (an unknown `--name=value`
+  is unresolved and the word after an unknown `--name` stays a target), and
+  any option value that is a URL as a target. MCP calls are cleared only by a safe top-level
   `url` with no other unsafe URL and no recipient or endpoint field, and
   `allow_paths` matches the resolved path.
 - Code files are checked when written, so a fetch script is refused before

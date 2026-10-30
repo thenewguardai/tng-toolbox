@@ -140,7 +140,10 @@ code calls an HTTP library) is checked, against its own targets.
   When curl or wget gain options, regenerate the tables from `--help`; an
   option missing from a table is read as a flag, so its value becomes a
   positional target (fails closed). Short clusters are walked as getopt
-  does, so `-sxhost:8080` is a proxy.
+  does, so `-sxhost:8080` is a proxy. Long-option prefixes are deliberately
+  not expanded: doing it right needs every flag, and guessing let a flag
+  swallow a target. Files the request reads its targets from (`wget -i`,
+  `curl -K`) are always unresolved, since they can change before the run.
 - **httpie is `[METHOD] URL [ITEM...]`** with METHOD any all-letters first
   word followed by another word, exactly as httpie decides. Items are skipped
   only when their key has no dot.
