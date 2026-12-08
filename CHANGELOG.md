@@ -2,6 +2,30 @@
 
 All notable changes to tng-toolbox plugins are documented here. Each plugin tracks its own version in `plugin.json`.
 
+## session-recall
+
+### 0.1.0 (2026-12-08)
+
+First release. A skill and a local full-text index for finding what was
+said, decided or run in past Claude Code and Codex sessions, built after a
+trial in which plain search over the raw transcripts recalled as much as a
+dedicated session search engine, and an index made it about three times
+faster.
+
+- `session_recall.py` (Python standard library, SQLite FTS5): `search`,
+  `show`, `sql`, `stats`, `refresh`. Indexes what was typed and written, tool
+  calls with their input, the start of each tool result, compaction
+  summaries and subagent transcripts; leaves out thinking blocks and request
+  metadata.
+- Refreshes itself on use when older than five minutes, behind a
+  non-blocking lock; removes transcripts that are gone; falls back to one
+  process when worker processes cannot start.
+- Reads zstd-compressed Codex sessions with Python 3.14 or the `zstd`
+  command, and reports how many it skipped when it has neither.
+- The index is readable by its owner only and never leaves the machine.
+- The skill tells Claude when to search, how to cite the session, and how to
+  search the raw files when the index cannot be used.
+
 ## pii-guard
 
 ### 0.1.0 (2026-10-30)

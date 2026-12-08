@@ -1,0 +1,12 @@
+{
+  "name": "session-recall",
+  "description": "Find what was said, decided or run in past Claude Code and Codex sessions: a local full-text index over the transcripts already on disk, and a skill that tells Claude when and how to search it.",
+  "version": "0.1.0",
+  "author": {
+    "name": "The New Guard AI",
+    "url": "https://thenewguard.ai"
+  },
+  "homepage": "https://github.com/thenewguardai/tng-toolbox/tree/main/session-recall",
+  "repository": "https://github.com/thenewguardai/tng-toolbox",
+  "license": "MIT"
+}
