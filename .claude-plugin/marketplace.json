@@ -24,6 +24,12 @@
       "description": "Refuse tool calls that would send your personal details to an outside service: User-Agent strings, query parameters, inline and written scripts, web fetches, searches and MCP calls",
       "source": "./pii-guard",
       "strict": true
+    },
+    {
+      "name": "session-recall",
+      "description": "Find what was said, decided or run in past Claude Code and Codex sessions: a local full-text index over the transcripts on disk and a skill that searches it",
+      "source": "./session-recall",
+      "strict": true
     }
   ]
 }

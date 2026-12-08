@@ -10,6 +10,7 @@ Currently shipping:
 - **chronicle** — git-notes provenance for AI conversations on commits
 - **copilot** — delegate work to GitHub Copilot CLI; review/adversarial-review/plan/rescue with `--wait`/`--background`, session continuity (`--continue`/`--resume`/`--name`), `--effort`, fine-grained tool permissions, rescue subagent, opt-in Stop review gate. Surface mirrors openai/codex-plugin-cc.
 - **pii-guard**: PreToolUse hook that refuses tool calls sending the user's personal details (account email, git email, configured values and patterns) to hosts outside a safe list
+- **session-recall**: a skill plus a stdlib SQLite full-text index over the Claude Code and Codex transcripts on disk, for recalling what past sessions said, decided or ran
 
 Design-only (no implementation yet): **scope-guard** — see `scope-guard/DESIGN.md` and the queue in `ROADMAP.md`.
 
@@ -42,6 +43,18 @@ python3 -m unittest pii-guard/tests/test_pii_guard.py -v
 
 Tests use synthetic values only. Never put a real person's details in a test,
 fixture or example: this repo is public.
+
+### session-recall
+
+```bash
+# Python unit tests (unittest; parsing, refresh, search and the command line)
+python3 -m unittest session-recall/tests/test_session_recall.py -v
+```
+
+Fixtures are synthetic. Never copy text from a real transcript into a test,
+fixture, example or README: this repo is public. Run the suite on the oldest
+and newest Python at hand; reading compressed Codex sessions takes a
+different path before Python 3.14.
 
 ### copilot-plugin-cc
 
@@ -115,6 +128,38 @@ The verdict scan is intentionally **forgiving** — it finds the first line star
 - **Classic PATs (`ghp_...`) are rejected** by Copilot CLI auth. Only fine-grained PATs (`github_pat_...`) with the *Copilot Requests* permission, or OAuth tokens, work. Don't use `ghp_...` as an example token anywhere.
 - **`-s` / `--silent`** is the documented best practice for `-p` invocations that pipe output. Sync read-only commands (`review`, `adversarial-review`, `plan`) auto-add it; `rescue` does NOT (we want full transcript in the log).
 - **Tool-permission patterns are richer than a comma list**: `shell(git:*)`, `read(.env)`, `write(src/*.ts)`, `url(github.com)`, `ServerName(tool)`. The companion forwards the whole pattern verbatim via `--allow-tool=<pattern>`.
+
+### session-recall: the script lives inside the skill
+
+`skills/session-recall/scripts/session_recall.py` sits under the skill, not in
+a top-level `scripts/`, because `SKILL.md` reaches it through
+`${CLAUDE_SKILL_DIR}`, which Claude Code replaces with the skill's own folder
+(checked with `claude --plugin-dir ./session-recall -p ...`: the session ran
+the script by its real path). There are no hooks: the index refreshes when it
+is used, behind a file lock, so many sessions can search at once. A search
+does not wait on another session's refresh, with one exception: the very
+first build, because a half-built index answers "not found" for things that
+are there.
+
+- **The index must mirror the transcripts.** A transcript that disappears is
+  removed at the next refresh. That also keeps a Codex rollout from being
+  listed twice after Codex compresses it and its file name changes.
+- **Worker processes are never forked, and import the module by name.** A
+  forked worker inherits the open lock file; when the indexing process was
+  killed, idle workers held the lock for good and the index silently stopped
+  updating (found in review, reproduced on 3.11). Workers start through
+  `forkserver` or `spawn` and exit when their parent is gone. Tests therefore
+  put the script's folder on `sys.path`; loading it by file location breaks
+  the pool.
+- **A refresh prunes only under the folders it listed.** Otherwise two
+  configuration folders sharing the default index delete each other's
+  sessions, and a folder that is unmounted for a moment loses its own.
+- **`sql` is fenced twice:** the statement must start with `SELECT` or
+  `WITH`, and an authorizer denies everything but reads. The read-only
+  connection alone lets `VACUUM INTO` write a full copy of the index
+  anywhere.
+- **Why keyword search and no embeddings:** `session-recall/README.md`, "Why
+  plain search". Do not add a vector store without a trial that beats it.
 
 ### pii-guard: statements, not substrings
 
