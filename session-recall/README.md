@@ -62,22 +62,35 @@ unchanged for phrase and NEAR queries.
 | What you typed and what the assistant wrote | Thinking blocks |
 | Every tool call with its input, up to 4,000 characters | Request metadata and attachments (most of a transcript's bytes) |
 | The first 2,000 characters of each tool result | The rest of long tool output |
-| Compaction summaries, session titles, working directory, timestamps | |
+| Compaction summaries | |
 | Subagent transcripts, linked to their parent session | |
+
+Each session's title, working directory and timestamps are stored beside its
+messages and come back with every hit. Full-text search covers the message
+text; narrow by the rest with `--project`, `--since`, `--until` or `sql`.
 
 Sources: `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`) and
 `~/.codex/sessions` (or `$CODEX_HOME/sessions`). Whichever exists is used.
 
 On one machine with 4,288 transcripts (24 GB on disk, six months of daily
-use), the index is 0.8 GB, a full build takes 17 seconds, a refresh with
-nothing changed takes 0.1 seconds and a search 0.05 seconds.
+use), the index is 0.8 GB after a full build and about 1 GB in daily use. A
+full build takes 17 seconds, a search 0.05 seconds, and a refresh 0.1 seconds
+when nothing changed. A transcript that changed is read again from its start,
+so a refresh that picks up four sessions in progress took 0.3 seconds.
+
+Two configuration folders (two `CLAUDE_CONFIG_DIR`s, say) can share one
+index: a refresh only removes transcripts that are gone from the folders it
+was pointed at.
 
 ## Privacy
 
 - The index is a copy of your transcripts' text. It lives at
   `~/.cache/session-recall/index.sqlite` (or under `$XDG_CACHE_HOME`), in a
-  folder only you can enter, in a file only you can read. Set
-  `SESSION_RECALL_DB` to put it elsewhere. Do not commit it or sync it.
+  file only you can read. The tool creates its folder so that only you can
+  enter it; a folder that already exists is left as you set it. Set
+  `SESSION_RECALL_DB` to put the index elsewhere. Do not commit it or sync it.
+- `sql` runs one `SELECT` and nothing else: it cannot change the index,
+  attach another file or write a copy somewhere.
 - Transcripts can contain anything typed or printed in a session, pasted
   keys included, and so can the index. Deleting the index file removes the
   copy; the transcripts are untouched.
@@ -105,6 +118,10 @@ the raw files when the index cannot be used.
 - Long tool output is cut in the index; the transcript file has all of it,
   and `show` prints its path.
 - The current session shows up in results a few minutes behind.
+- The first search on a machine builds the index. Searches started by other
+  sessions meanwhile wait for it, up to three minutes, and say so if it is
+  still not ready. After that, a search never waits on another session's
+  refresh: it uses the index as it is and says how old it is.
 - Windows is untested. Without `fcntl`, two refreshes at once wait on
   SQLite's own lock.
 

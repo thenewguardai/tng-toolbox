@@ -9,11 +9,14 @@ import io
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -158,6 +161,31 @@ class TestParsing(RecallCase):
         self.assertNotIn("marmalade", " ".join(m.text for m in parsed.messages))  # developer messages are skipped
 
 
+    def test_codex_prompt_typed_twice_is_two_messages(self):
+        def response(text, second):
+            return {"timestamp": f"2026-09-23T10:00:{second:02d}Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
+
+        def event(text, second):
+            return {"timestamp": f"2026-09-23T10:00:{second:02d}Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}}}
+
+        orders = {
+            "response-first": [response("run the tests again", 1), event("run the tests again", 2), response("run the tests again", 3), event("run the tests again", 4)],
+            "event-first": [event("run the tests again", 1), response("run the tests again", 2), event("run the tests again", 3), response("run the tests again", 4)],
+            "event-only": [event("run the tests again", 1), event("run the tests again", 3)],
+        }
+        for name, records in orders.items():
+            path = self.codex_root / "2026" / "09" / "23" / f"rollout-{name}.jsonl"
+            write_jsonl(path, records)
+            parsed = session_recall.parse_codex_file(path, self.codex_root)
+            self.assertEqual([m.text for m in parsed.messages], ["run the tests again"] * 2, name)
+            self.assertNotEqual(parsed.messages[0].ts, parsed.messages[1].ts, name)
+
+        # Text the harness injects each turn has no event copy and is kept once.
+        injected = self.codex_root / "2026" / "09" / "23" / "rollout-injected.jsonl"
+        write_jsonl(injected, [response("environment notes", 1), response("environment notes", 2)])
+        self.assertEqual(len(session_recall.parse_codex_file(injected, self.codex_root).messages), 1)
+
+
 @unittest.skipUnless(session_recall.zstd_available(), "needs Python 3.14 or the zstd command")
 class TestCompressedCodex(RecallCase):
     def compress(self):
@@ -183,6 +211,15 @@ class TestCompressedCodex(RecallCase):
         rows = self.reader().execute("SELECT path FROM sessions WHERE session_id = 'cdx-9'").fetchall()
         self.assertEqual(len(rows), 1)
         self.assertTrue(rows[0]["path"].endswith(".zst"))
+
+    def test_a_rollout_present_both_plain_and_compressed_is_indexed_once(self):
+        original = self.codex_file.read_text(encoding="utf-8")
+        self.compress()
+        self.codex_file.write_text(original, encoding="utf-8")
+        self.build()
+        rows = self.reader().execute("SELECT path FROM sessions WHERE session_id = 'cdx-9'").fetchall()
+        self.assertEqual([Path(r["path"]).name for r in rows], [self.codex_file.name])
+        self.assertEqual(len(session_recall.search(self.reader(), "mirror the strip")[1]), 1)
 
     def test_without_zstd_support_compressed_files_are_counted_not_dropped_silently(self):
         self.compress()
@@ -236,6 +273,33 @@ class TestSearch(RecallCase):
         rows = session_recall.show(self.reader(), "aaaa", seq=0, context=0)
         self.assertEqual([r["session_id"] for r in rows], ["aaaa-1111"])
         self.assertEqual(session_recall.show(self.reader(), "a%", seq=0, context=0), [])  # % is not a wildcard
+        self.assertEqual(session_recall.show(self.reader(), "AAAA", seq=0, context=0), [])  # case matters
+
+    def test_show_prefers_the_exact_id_and_refuses_an_ambiguous_start(self):
+        write_jsonl(self.claude_root / "-home-dev-widgets" / "aaaa-1111-b.jsonl", [claude_user("a later session about hinges")])
+        self.build()
+        exact = session_recall.show(self.reader(), "aaaa-1111", seq=0, context=5)
+        self.assertEqual({r["session_id"] for r in exact}, {"aaaa-1111"})
+        with self.assertRaises(session_recall.AmbiguousSession) as raised:
+            session_recall.show(self.reader(), "aaaa", seq=0, context=0)
+        self.assertEqual(sorted(c["session_id"] for c in raised.exception.candidates), ["aaaa-1111", "aaaa-1111-b"])
+        code, out, err = self.run_cli("show", "aaaa", "--seq", "0", "--no-refresh")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("aaaa-1111-b", err)
+
+    def test_sql_reads_and_cannot_write_a_copy_elsewhere(self):
+        connection = self.reader()
+        self.assertEqual(session_recall.run_sql(connection, "SELECT count(*) AS n FROM sessions", 5), [{"n": 4}])
+        matched = session_recall.run_sql(connection, "WITH hits AS (SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'turnips') SELECT count(*) AS n FROM hits", 5)
+        self.assertEqual(matched, [{"n": 1}])
+        copy = self.tmp / "copy.sqlite"
+        for statement in (f"VACUUM INTO '{copy}'", f"ATTACH 'file:{copy}?mode=rwc' AS other", "DELETE FROM sessions", "PRAGMA table_info(sessions)"):
+            with self.assertRaises(ValueError, msg=statement):
+                session_recall.run_sql(connection, statement, 5)
+        for statement in (f"SELECT 1; VACUUM INTO '{copy}'", "SELECT * FROM pragma_database_list"):
+            with self.assertRaises((sqlite3.Error, sqlite3.Warning, ValueError), msg=statement):
+                session_recall.run_sql(connection, statement, 5)
+        self.assertFalse(copy.exists())
 
     def test_query_connection_is_read_only(self):
         with self.assertRaises(sqlite3.OperationalError):
@@ -304,6 +368,105 @@ class TestRefresh(RecallCase):
         self.build()
         self.assertEqual(stat.S_IMODE(os.stat(str(self.db)).st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.stat(str(self.db.parent)).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.db) + ".lock").st_mode), 0o600)
+        for leftover in self.db.parent.glob("index.sqlite-*"):
+            self.assertEqual(stat.S_IMODE(os.stat(str(leftover)).st_mode), 0o600, leftover.name)
+
+    def test_an_index_left_readable_by_others_is_tightened_and_its_folder_left_alone(self):
+        self.db.parent.mkdir(mode=0o755)
+        os.chmod(str(self.db.parent), 0o755)
+        for name in (self.db, Path(str(self.db) + ".lock")):
+            name.touch()
+            os.chmod(str(name), 0o644)
+        self.build()
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.db)).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.db) + ".lock").st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.db.parent)).st_mode), 0o755)
+
+    def test_two_transcript_folders_can_share_one_index(self):
+        self.build()
+        other_root = self.tmp / "other-claude"
+        write_jsonl(other_root / "-home-dev-second" / "eeee-5555.jsonl", [claude_user("a note about quinces")])
+        counts = session_recall.build(self.db, other_root, None, workers=1)
+        self.assertEqual((counts["files_indexed"], counts["files_removed"]), (1, 0))
+        self.assertTrue(session_recall.search(self.reader(), "turnips")[1])
+        self.assertTrue(session_recall.search(self.reader(), "quinces")[1])
+        # Deleting a transcript under a listed folder still removes it; the other folder's stay.
+        (other_root / "-home-dev-second" / "eeee-5555.jsonl").unlink()
+        self.assertEqual(session_recall.build(self.db, other_root, None, workers=1)["files_removed"], 1)
+        self.assertTrue(session_recall.search(self.reader(), "turnips")[1])
+
+    def test_a_folder_that_is_missing_for_now_keeps_its_sessions(self):
+        self.build()
+        parked = self.tmp / "claude-parked"
+        self.claude_root.rename(parked)
+        self.assertEqual(self.build()["files_removed"], 0)
+        self.assertTrue(session_recall.search(self.reader(), "turnips")[1])
+
+    def test_an_index_path_with_url_characters_works(self):
+        odd = self.tmp / "odd#dir?x%20" / "index.sqlite"
+        session_recall.build(odd, self.claude_root, self.codex_root, workers=1)
+        connection = session_recall.connect(odd, read_only=True)
+        self.addCleanup(connection.close)
+        self.assertTrue(session_recall.search(connection, "turnips")[1])
+        self.assertIsNotNone(session_recall.seconds_since_refresh(odd))
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.name.startswith("odd")), ["odd#dir?x%20"])
+
+    def test_workers_do_not_inherit_the_lock(self):
+        self.assertNotEqual(session_recall._pool_context().get_start_method(), "fork")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_killing_a_refresh_releases_the_lock_and_stops_its_workers(self):
+        # A named pipe posing as a transcript: the worker that opens it waits
+        # for ever, so the refresh is certain to be mid-run when it is killed.
+        stuck_root = self.tmp / "stuck-claude"
+        for index in range(session_recall.INLINE_PARSE_LIMIT + 1):
+            write_jsonl(stuck_root / "-home-dev-stuck" / f"ffff-{index}.jsonl", [claude_user(f"note number {index}")])
+        pipe = stuck_root / "-home-dev-stuck" / "pipe.jsonl"
+        os.mkfifo(str(pipe))
+        lock_path = str(self.db) + ".lock"
+        process = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "refresh", "--workers", "2", "--db", str(self.db), "--claude-root", str(stuck_root), "--codex-root", str(self.tmp / "none")],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(process.kill)
+
+        def lock_is_free():
+            if not os.path.exists(lock_path):
+                return True
+            with open(lock_path, "r+") as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return False
+                return True
+
+        def a_worker_waits_on_the_pipe():
+            try:
+                os.close(os.open(str(pipe), os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:  # nothing has the pipe open for reading
+                return False
+            return True
+
+        deadline = time.monotonic() + 20
+        while lock_is_free() and time.monotonic() < deadline:
+            self.assertIsNone(process.poll(), "the refresh ended instead of waiting on the pipe")
+            time.sleep(0.02)
+        time.sleep(1.5)  # the small files are done and a worker is waiting on the pipe
+        self.assertIsNone(process.poll(), "the refresh ended instead of waiting on the pipe")
+        process.send_signal(signal.SIGKILL)
+        process.wait()
+
+        deadline = time.monotonic() + 10
+        while not lock_is_free() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(lock_is_free(), "the lock is still held after the refresh was killed")
+        time.sleep(2.5)  # workers check for their parent once a second
+        self.assertFalse(a_worker_waits_on_the_pipe(), "a worker outlived the killed refresh")
+        pipe.unlink()
+        counts = session_recall.build(self.db, stuck_root, None, workers=1)
+        self.assertEqual(counts["skipped_locked"], 0)
+        self.assertEqual(counts["files_indexed"] + counts["files_unchanged"], session_recall.INLINE_PARSE_LIMIT + 1)
 
 
 class TestCommandLine(RecallCase):
@@ -343,7 +506,59 @@ class TestCommandLine(RecallCase):
         self.assertEqual(json.loads(out), {"n": 1})
         code, _, err = self.run_cli("sql", "DELETE FROM sessions")
         self.assertEqual(code, 1)
-        self.assertIn("sql error", err)
+        self.assertIn("one SELECT statement", err)
+        code, out, _ = self.run_cli("sql", "SELECT block FROM messages_fts_data LIMIT 1")
+        self.assertEqual(code, 0)
+        self.assertRegex(json.loads(out)["block"], r"^<\d+ bytes>$")
+        code, _, err = self.run_cli("sql", "SELECT nope FROM sessions")
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+
+    def test_a_bad_raw_query_is_an_error_message_not_a_traceback(self):
+        self.run_cli("refresh")
+        code, out, err = self.run_cli("search", "foo AND (", "--raw")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("error:", err)
+
+    def test_a_first_build_by_another_session_is_waited_for(self):
+        self.db.parent.mkdir(parents=True)
+        held = open(str(self.db) + ".lock", "w")
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with mock.patch.object(session_recall, "FIRST_BUILD_WAIT_SECONDS", 0.3):
+            code, out, err = self.run_cli("search", "teal palette")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("still building", err)
+
+        threading.Timer(0.4, lambda: fcntl.flock(held, fcntl.LOCK_UN)).start()
+        with mock.patch.object(session_recall, "FIRST_BUILD_WAIT_SECONDS", 10.0):
+            code, out, _ = self.run_cli("search", "teal palette")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.splitlines()[0])["hits"], 1)
+
+    def test_a_search_during_a_later_refresh_uses_the_index_and_says_so(self):
+        self.run_cli("refresh")
+        with open(str(self.db) + ".lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            code, out, err = self.run_cli("search", "teal palette", "--max-age", "0")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.splitlines()[0])["hits"], 1)
+        self.assertIn("another session is refreshing", err)
+
+    def test_a_failed_refresh_falls_back_to_the_index_as_it_was(self):
+        self.run_cli("refresh")
+        with mock.patch.object(session_recall, "build", side_effect=OSError("disk full")):
+            code, out, err = self.run_cli("search", "teal palette", "--max-age", "0")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.splitlines()[0])["hits"], 1)
+            self.assertIn("could not be refreshed", err)
+
+    def test_an_index_with_no_tables_is_an_error_message_not_a_traceback(self):
+        self.db.parent.mkdir(parents=True)
+        self.db.touch()
+        code, out, err = self.run_cli("search", "teal", "--no-refresh")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("error:", err)
 
     def test_script_runs_as_a_program(self):
         completed = subprocess.run(

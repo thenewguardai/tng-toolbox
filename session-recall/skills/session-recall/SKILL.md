@@ -46,7 +46,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/session_recall.py" show SESSION_ID --seq N 
 ```
 
 Prints the messages before and after message `N` of that session, with the
-transcript's `path`. The start of a session id is enough.
+transcript's `path`. The start of a session id is enough; if more than one
+session starts that way, `show` lists them and you give more of the id.
 
 ## Anything else
 
@@ -54,7 +55,7 @@ transcript's `path`. The start of a session id is enough.
 python3 "${CLAUDE_SKILL_DIR}/scripts/session_recall.py" sql "SELECT ..."
 ```
 
-One read-only statement. Tables: `sessions(session_pk, session_id,
+One `SELECT` statement; anything else is refused. Tables: `sessions(session_pk, session_id,
 parent_session_id, source, is_subagent, path, project, cwd, title, first_ts,
 last_ts, message_count)` and `messages(session_pk, seq, ts, role, tool,
 text)`, joined on `session_pk`; `messages_fts` is the full-text table (`rowid`
@@ -70,9 +71,12 @@ now; `refresh --full` re-reads everything.
   (cut at 4,000 characters), and the first 2,000 characters of each tool
   result. Thinking blocks and harness metadata are left out.
 - It updates itself: a search first indexes new and changed transcripts when
-  the index is more than five minutes old (`--max-age 0` forces it,
+  the index is more than five minutes old (`--max-age 0` asks for that now,
   `--no-refresh` skips it). The first run builds everything and can take a
-  minute.
+  minute. A note on stderr says when another session was already refreshing
+  and the search used the index as it was; an `error:` line with exit code 1
+  means there is no finished index yet, so try again in a minute or search
+  the raw files as described below. Neither means "not found".
 - The current session is in the index too, a few minutes behind. Leave it out
   with `--until` or ignore its hits.
 - A long tool output that was cut is still whole in the transcript file. Read

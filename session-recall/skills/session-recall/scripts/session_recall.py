@@ -21,13 +21,16 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import multiprocessing
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
@@ -58,6 +61,8 @@ CLAUDE_WANTED_MARKERS = ('"type":"user"', '"type":"assistant"', '"type":"custom-
 DEFAULT_MAX_AGE_SECONDS = 300
 # Below this many changed files a process pool costs more than it saves.
 INLINE_PARSE_LIMIT = 4
+# How long a search waits for another session's first build of the index.
+FIRST_BUILD_WAIT_SECONDS = 180.0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -268,7 +273,25 @@ def parse_codex_file(path: Path, root: Path) -> ParsedSession:
         is_subagent=False,
         project=None,
     )
-    seen_user_text = set()
+    # A typed prompt is recorded twice, as a response_item and as a completed
+    # UserMessage event, in either order. Each copy cancels one copy from the
+    # other record kind, so a prompt typed twice is still two messages.
+    # response_item text that repeats with no event copy is text the harness
+    # injects every turn, and is kept once.
+    unmatched = {"response": Counter(), "event": Counter()}  # type: Dict[str, Counter]
+    seen_response_text = set()
+
+    def is_new_user_text(text: str, kind: str) -> bool:
+        other = "event" if kind == "response" else "response"
+        if unmatched[other][text] > 0:
+            unmatched[other][text] -= 1
+            return False
+        if kind == "response":
+            if text in seen_response_text:
+                return False
+            seen_response_text.add(text)
+        unmatched[kind][text] += 1
+        return True
 
     def add(ts: Optional[str], role: str, tool: Optional[str], text: str, limit: int) -> None:
         if text.strip():
@@ -297,8 +320,7 @@ def parse_codex_file(path: Path, root: Path) -> ParsedSession:
             item = payload.get("item")
             if payload.get("type") == "item_completed" and isinstance(item, dict) and item.get("type") == "UserMessage":
                 typed = _flatten_blocks(item.get("content"))
-                if typed not in seen_user_text:
-                    seen_user_text.add(typed)
+                if is_new_user_text(typed, "event"):
                     add(ts, "user", None, typed, PROSE_LIMIT)
             continue
         if kind != "response_item":
@@ -307,9 +329,9 @@ def parse_codex_file(path: Path, root: Path) -> ParsedSession:
         if item_type == "message":
             role = payload.get("role")
             text = _flatten_blocks(payload.get("content"))
-            if role == "user" and text not in seen_user_text:
-                seen_user_text.add(text)
-                add(ts, "user", None, text, PROSE_LIMIT)
+            if role == "user":
+                if is_new_user_text(text, "response"):
+                    add(ts, "user", None, text, PROSE_LIMIT)
             elif role == "assistant":
                 add(ts, "assistant", None, text, PROSE_LIMIT)
         elif item_type.endswith("_call"):
@@ -329,30 +351,99 @@ def _parse_job(job: Tuple[str, str, str]) -> ParsedSession:
     return parser(Path(path), Path(root))
 
 
+def scanned_roots(claude_root: Optional[Path], codex_root: Optional[Path]) -> List[Tuple[str, str]]:
+    """The transcript folders that exist right now, as (source, absolute path)."""
+    roots = []
+    for source, root in (("claude", claude_root), ("codex", codex_root)):
+        if root is not None and root.is_dir():
+            roots.append((source, os.path.abspath(str(root))))
+    return roots
+
+
 def discover(claude_root: Optional[Path], codex_root: Optional[Path]) -> List[Tuple[str, str, str]]:
     jobs: List[Tuple[str, str, str]] = []
-    if claude_root is not None and claude_root.is_dir():
-        jobs += [("claude", str(p), str(claude_root)) for p in claude_root.rglob("*.jsonl")]
-    if codex_root is not None and codex_root.is_dir():
-        for pattern in ("rollout-*.jsonl", "rollout-*.jsonl.zst"):
-            jobs += [("codex", str(p), str(codex_root)) for p in codex_root.rglob(pattern)]
+    for source, root in scanned_roots(claude_root, codex_root):
+        if source == "claude":
+            jobs += [("claude", str(p), root) for p in Path(root).rglob("*.jsonl")]
+            continue
+        plain = {str(p) for p in Path(root).rglob("rollout-*.jsonl")}
+        jobs += [("codex", path, root) for path in plain]
+        # While Codex compresses a rollout both copies exist; index one of them.
+        jobs += [
+            ("codex", str(p), root)
+            for p in Path(root).rglob("rollout-*.jsonl.zst")
+            if _strip_suffix(str(p), ".zst") not in plain
+        ]
     return jobs
+
+
+def _owner_only(path: str) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _create_owner_only(path: str) -> None:
+    """Create the file if it is missing, so it never exists with wider permissions."""
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    _owner_only(path)
 
 
 def connect(db_path: Path, read_only: bool = False) -> sqlite3.Connection:
     if read_only:
-        connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        # as_uri escapes "#", "?" and "%", which would otherwise cut the file name short.
+        uri = Path(os.path.abspath(str(db_path))).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True)
     else:
         # The index holds transcript text, which can include anything typed or
-        # printed in a session: keep it readable by its owner only.
+        # printed in a session: keep it readable by its owner only. A folder
+        # that already exists is left as its owner set it.
         db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fresh = not db_path.exists()
+        _create_owner_only(str(db_path))
         connection = sqlite3.connect(str(db_path), timeout=30)
-        if fresh:
-            os.chmod(str(db_path), 0o600)
         connection.executescript(SCHEMA)
     connection.row_factory = sqlite3.Row
     return connection
+
+
+def _acquire(lock: IO[str], wait_seconds: float) -> bool:
+    if fcntl is None:
+        return True
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+
+
+def _pool_context() -> Any:
+    # Not fork: a forked worker inherits the open lock file, and if the
+    # indexing process is killed the idle workers would hold the lock forever.
+    methods = multiprocessing.get_all_start_methods()
+    return multiprocessing.get_context("forkserver" if "forkserver" in methods else "spawn")
+
+
+def _exit_with_parent(parent_pid: int) -> None:
+    """Worker start-up: stop this worker once the indexing process is gone."""
+    if os.name != "posix":
+        return
+
+    def watch() -> None:
+        while True:
+            time.sleep(1)
+            try:
+                os.kill(parent_pid, 0)
+            except ProcessLookupError:
+                os._exit(0)
+            except OSError:  # it exists but belongs to someone else
+                pass
+
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def _delete_session_rows(connection: sqlite3.Connection, path: str) -> None:
@@ -411,11 +502,13 @@ def build(
     codex_root: Optional[Path],
     workers: int,
     full: bool = False,
+    wait_for_lock: float = 0.0,
 ) -> Dict[str, int]:
     """Index every transcript that is new or changed, and drop the ones that are gone.
 
-    Returns counts. `skipped_locked` is 1 when another process was already
-    refreshing this index; nothing is changed in that case.
+    Returns counts. `skipped_locked` is 1 when another process was refreshing
+    this index for the whole of `wait_for_lock` seconds; nothing is changed
+    in that case.
     """
     counts = {
         "files_indexed": 0,
@@ -427,13 +520,11 @@ def build(
         "skipped_locked": 0,
     }
     db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(str(db_path) + ".lock", "w") as lock:
-        if fcntl is not None:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                counts["skipped_locked"] = 1
-                return counts
+    _create_owner_only(str(db_path) + ".lock")
+    with open(str(db_path) + ".lock", "r+") as lock:
+        if not _acquire(lock, wait_for_lock):
+            counts["skipped_locked"] = 1
+            return counts
         connection = connect(db_path)
         connection.execute("PRAGMA journal_mode = WAL")
         known = {row["path"]: (row["size"], row["mtime_ns"]) for row in connection.execute("SELECT * FROM files")}
@@ -459,10 +550,15 @@ def build(
 
         # A transcript that is gone (retention cleanup, or a Codex rollout that
         # was compressed and now has a new name) must not linger in the index.
+        # Only under a folder that was listed just now: an index shared by two
+        # configuration folders keeps both, and a folder that is missing for
+        # the moment (unmounted, renamed) keeps what was indexed from it.
+        listed = [os.path.join(root, "") for _, root in scanned_roots(claude_root, codex_root)]
         with connection:
             for path in set(known) - seen_paths:
-                _delete_session_rows(connection, path)
-                counts["files_removed"] += 1
+                if any(path.startswith(root) for root in listed):
+                    _delete_session_rows(connection, path)
+                    counts["files_removed"] += 1
 
         started = time.monotonic()
 
@@ -504,7 +600,12 @@ def build(
             # A bounded window keeps parsed-but-unwritten sessions from piling up in memory.
             window = workers * 2
             try:
-                with ProcessPoolExecutor(max_workers=workers) as pool:
+                with ProcessPoolExecutor(
+                    max_workers=workers,
+                    mp_context=_pool_context(),
+                    initializer=_exit_with_parent,
+                    initargs=(os.getpid(),),
+                ) as pool:
                     pending = set()
                     for _, job in jobs:
                         pending.add(pool.submit(_parse_job, job))
@@ -533,10 +634,14 @@ def seconds_since_refresh(db_path: Path) -> Optional[float]:
         return None
     try:
         connection = connect(db_path, read_only=True)
-        row = connection.execute("SELECT value FROM meta WHERE key = 'refreshed_at'").fetchone()
-        connection.close()
     except sqlite3.Error:
         return None
+    try:
+        row = connection.execute("SELECT value FROM meta WHERE key = 'refreshed_at'").fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
     return None if row is None else max(0.0, time.time() - float(row[0]))
 
 
@@ -594,26 +699,82 @@ def search(
     return attempts[-1][0], []
 
 
+class AmbiguousSession(Exception):
+    """The start of a session id that more than one session has."""
+
+    def __init__(self, candidates: List[Dict[str, Any]]) -> None:
+        super().__init__("more than one session id starts that way")
+        self.candidates = candidates
+
+
+def find_sessions(connection: sqlite3.Connection, session_id: str) -> List[Dict[str, Any]]:
+    """The session with exactly this id; failing that, every session whose id starts with it."""
+    columns = "session_pk, session_id, project, first_ts, path"
+    exact = connection.execute(f"SELECT {columns} FROM sessions WHERE session_id = ?", (session_id,)).fetchall()
+    if exact:
+        return [dict(row) for row in exact]
+    started = connection.execute(
+        f"SELECT {columns} FROM sessions WHERE substr(session_id, 1, ?) = ? ORDER BY first_ts LIMIT 20",
+        (len(session_id), session_id),
+    ).fetchall()
+    return [dict(row) for row in started]
+
+
 def show(connection: sqlite3.Connection, session_id: str, seq: int, context: int) -> List[Dict[str, Any]]:
-    """Messages around one hit. The session may be named by the start of its id."""
+    """Messages around one hit. The session may be named by the start of its id,
+    as long as only one session's id starts that way."""
+    sessions = find_sessions(connection, session_id)
+    if not sessions:
+        return []
+    if len({session["session_id"] for session in sessions}) > 1:
+        raise AmbiguousSession(sessions)
+    marks = ",".join("?" for _ in sessions)
     rows = connection.execute(
         "SELECT s.session_id, s.project, s.path, m.seq, m.ts, m.role, m.tool, m.text FROM messages m"
         " JOIN sessions s ON s.session_pk = m.session_pk"
-        " WHERE (s.session_id = ? OR s.session_id LIKE ? ESCAPE '\\') AND m.seq BETWEEN ? AND ?"
-        " ORDER BY s.session_id, m.seq",
-        (session_id, _like_prefix(session_id), seq - context, seq + context),
+        f" WHERE s.session_pk IN ({marks}) AND m.seq BETWEEN ? AND ?"
+        " ORDER BY s.session_pk, m.seq",
+        [session["session_pk"] for session in sessions] + [seq - context, seq + context],
     ).fetchall()
     return [dict(row) for row in rows]
 
 
-def _like_prefix(text: str) -> str:
-    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return escaped + "%"
+# What a statement given to `sql` may do: read. The read-only connection
+# alone does not stop VACUUM INTO or ATTACH from writing a copy elsewhere.
+_SQL_READ_ACTIONS = {
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
+    getattr(sqlite3, "SQLITE_RECURSIVE", 33),
+}
+
+
+def _read_only_authorizer(action: int, first: Optional[str], *_: Any) -> int:
+    if action in _SQL_READ_ACTIONS:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA and first == "data_version":  # full-text search asks this itself
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def run_sql(connection: sqlite3.Connection, statement: str, limit: int) -> List[Dict[str, Any]]:
+    """Run one SELECT. Raises ValueError for anything else, sqlite3.Error when it fails."""
+    if not re.match(r"\s*(select|with)\b", statement, re.IGNORECASE):
+        raise ValueError("sql takes one SELECT statement")
+    connection.set_authorizer(_read_only_authorizer)
+    try:
+        return [dict(row) for row in connection.execute(statement).fetchmany(limit)]
+    finally:
+        connection.set_authorizer(None)
+
+
+def _json_fallback(value: Any) -> str:
+    return f"<{len(value)} bytes>" if isinstance(value, (bytes, bytearray)) else repr(value)
 
 
 def _print_rows(rows: Iterable[Dict[str, Any]]) -> None:
     for row in rows:
-        print(json.dumps(row, ensure_ascii=False))
+        print(json.dumps(row, ensure_ascii=False, default=_json_fallback))
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
@@ -630,16 +791,47 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _refresh_if_stale(arguments: argparse.Namespace, db_path: Path) -> None:
+def _refresh_if_stale(arguments: argparse.Namespace, db_path: Path) -> bool:
+    """Bring the index up to date when it is old. False when there is no finished index to search."""
     if arguments.no_refresh:
-        return
+        return True
     age = seconds_since_refresh(db_path)
     if age is not None and age < arguments.max_age:
-        return
+        return True
     if age is None:
         print("building the session index for the first time; this can take a minute", file=sys.stderr, flush=True)
-    counts = build(db_path, _claude_root(arguments), _codex_root(arguments), arguments.workers)
+    try:
+        # A first build by another session is waited for: searching a
+        # half-built index would report "not found" for things that are there.
+        counts = build(
+            db_path,
+            _claude_root(arguments),
+            _codex_root(arguments),
+            arguments.workers,
+            wait_for_lock=FIRST_BUILD_WAIT_SECONDS if age is None else 0.0,
+        )
+    except Exception as error:  # a full disk or a damaged index must not hide what is already indexed
+        if age is None:
+            print(f"error: the index could not be built: {error!r}", file=sys.stderr)
+            return False
+        print(
+            f"note: the index could not be refreshed ({error!r}); searching it as it was {round(age)} seconds ago",
+            file=sys.stderr,
+        )
+        return True
     _report_problems(counts)
+    if counts["skipped_locked"]:
+        if age is None:
+            print(
+                "error: another session is still building the index for the first time; try again in a minute",
+                file=sys.stderr,
+            )
+            return False
+        print(
+            f"note: another session is refreshing the index; searching it as it was {round(age)} seconds ago",
+            file=sys.stderr,
+        )
+    return True
 
 
 def _report_problems(counts: Dict[str, int]) -> None:
@@ -704,45 +896,59 @@ def main(argv: Optional[List[str]] = None) -> int:
         counts = build(db_path, _claude_root(arguments), _codex_root(arguments), arguments.workers, full=arguments.full)
         print(json.dumps(counts))
         _report_problems(counts)
+        if counts["skipped_locked"]:
+            print("note: another refresh of this index is already running; nothing was done", file=sys.stderr)
         return 0
 
-    _refresh_if_stale(arguments, db_path)
+    if not _refresh_if_stale(arguments, db_path):
+        return 1
     if not db_path.exists():
         print(f"no index at {db_path} and nothing to build it from", file=sys.stderr)
         return 1
-    connection = connect(db_path, read_only=True)
-    if arguments.command == "search":
-        mode, rows = search(
-            connection,
-            arguments.query,
-            raw=arguments.raw,
-            project=arguments.project,
-            since=arguments.since,
-            until=arguments.until,
-            role=arguments.role,
-            include_subagents=not arguments.no_subagents,
-            limit=arguments.limit,
-        )
-        print(json.dumps({"matched": mode, "hits": len(rows)}))
-        _print_rows(rows)
-    elif arguments.command == "show":
-        _print_rows(show(connection, arguments.session_id, arguments.seq, arguments.context))
-    elif arguments.command == "sql":
-        try:
-            cursor = connection.execute(arguments.statement)
-        except sqlite3.Error as error:
-            print(f"sql error: {error}", file=sys.stderr)
-            return 1
-        _print_rows(dict(row) for row in cursor.fetchmany(arguments.limit))
-    elif arguments.command == "stats":
-        summary: Dict[str, Any] = {"index": str(db_path)}
-        for table in ("files", "sessions", "messages"):
-            summary[table] = connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-        span = connection.execute("SELECT min(first_ts), max(last_ts) FROM sessions").fetchone()
-        summary["first_message"], summary["last_message"] = span[0], span[1]
-        age = seconds_since_refresh(db_path)
-        summary["seconds_since_refresh"] = None if age is None else round(age)
-        print(json.dumps(summary))
+    connection = None  # type: Optional[sqlite3.Connection]
+    try:
+        connection = connect(db_path, read_only=True)
+        if arguments.command == "search":
+            mode, rows = search(
+                connection,
+                arguments.query,
+                raw=arguments.raw,
+                project=arguments.project,
+                since=arguments.since,
+                until=arguments.until,
+                role=arguments.role,
+                include_subagents=not arguments.no_subagents,
+                limit=arguments.limit,
+            )
+            print(json.dumps({"matched": mode, "hits": len(rows)}))
+            _print_rows(rows)
+        elif arguments.command == "show":
+            _print_rows(show(connection, arguments.session_id, arguments.seq, arguments.context))
+        elif arguments.command == "sql":
+            _print_rows(run_sql(connection, arguments.statement, arguments.limit))
+        elif arguments.command == "stats":
+            summary: Dict[str, Any] = {"index": str(db_path)}
+            for table in ("files", "sessions", "messages"):
+                summary[table] = connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            span = connection.execute("SELECT min(first_ts), max(last_ts) FROM sessions").fetchone()
+            summary["first_message"], summary["last_message"] = span[0], span[1]
+            age = seconds_since_refresh(db_path)
+            summary["seconds_since_refresh"] = None if age is None else round(age)
+            print(json.dumps(summary))
+    except AmbiguousSession as error:
+        print(f"error: more than one session id starts with {arguments.session_id!r}; give more of it:", file=sys.stderr)
+        for candidate in error.candidates:
+            print(f"  {candidate['session_id']}  {candidate['first_ts']}  {candidate['project']}", file=sys.stderr)
+        return 1
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    except sqlite3.Error as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    finally:
+        if connection is not None:
+            connection.close()
     return 0
 
 
