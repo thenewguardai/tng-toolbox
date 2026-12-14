@@ -35,7 +35,7 @@ Narrow with:
 
 - `--project PART` part of the working directory or project folder, for example `--project my-app`
 - `--since 2026-10-01` and `--until 2026-11-01` (ISO dates; until is exclusive)
-- `--role user` only what the person typed; also `assistant`, `tool_use` (commands and tool inputs), `tool_result`, `summary` (compaction summaries)
+- `--role user` only what the person typed; also `assistant`, `tool_use` (tool names, commands and tool inputs), `tool_result`, `summary` (compaction summaries), `context` (text a Codex harness added in the person's name: environment, AGENTS.md, a subagent's brief)
 - `--no-subagents` leave out subagent transcripts
 - `--limit 20` more results (default 10)
 
@@ -89,7 +89,8 @@ now; `refresh --full` re-reads everything.
 - Cite the source so it can be checked: project or working directory, date,
   session id.
 - Prefer what the person said (`--role user`) for decisions and preferences;
-  an assistant message is a claim made at the time, not a verified fact.
+  an assistant message is a claim made at the time, not a verified fact, and
+  a `context` message is the harness speaking, not the person.
 - If the sessions do not contain it, say so. Do not fill the gap from general
   knowledge and present it as recalled.
 - Transcripts can contain secrets and personal details that were typed or

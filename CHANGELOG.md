@@ -14,15 +14,19 @@ faster.
 
 - `session_recall.py` (Python standard library, SQLite FTS5): `search`,
   `show`, `sql`, `stats`, `refresh`. Indexes what was typed and written, tool
-  calls with their input, the start of each tool result, compaction
-  summaries and subagent transcripts; leaves out thinking blocks and request
-  metadata.
+  calls with their names and input, the start of each tool result,
+  compaction summaries and subagent transcripts; leaves out thinking blocks
+  and request metadata.
+- In Codex sessions, `--role user` is what was typed: user-role records the
+  harness wrote (environment context, AGENTS.md, a subagent's brief) are
+  indexed as `context`. A Codex subagent has its own id and points at its
+  parent.
 - Refreshes itself on use when older than five minutes, behind a lock, so
   no session waits on another's refresh (only on the very first build);
   removes transcripts that are gone from the folders it reads, so two
-  configuration folders can share one index; falls back to one process when
-  worker processes cannot start; a refresh that is killed leaves no lock
-  behind.
+  configuration folders can share one index, each with its own age; falls
+  back to one process when worker processes cannot start; a refresh that is
+  killed leaves no lock behind; an index from an earlier layout is rebuilt.
 - Reads zstd-compressed Codex sessions with Python 3.14 or the `zstd`
   command, and reports how many it skipped when it has neither.
 - The index is readable by its owner only and never leaves the machine;

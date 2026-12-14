@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -26,6 +27,30 @@ SCRIPT = Path(__file__).resolve().parent.parent / "skills" / "session-recall" / 
 sys.path.insert(0, str(SCRIPT.parent))
 
 import session_recall  # noqa: E402
+
+
+def workers_can_start():
+    """False in a sandbox that forbids starting worker processes."""
+    try:
+        with ProcessPoolExecutor(max_workers=1, mp_context=session_recall._pool_context()) as pool:
+            return pool.submit(int, "1").result(timeout=60) == 1
+    except Exception:
+        return False
+
+
+NEEDS_WORKERS = unittest.skipUnless(workers_can_start(), "worker processes cannot start here")
+
+
+def codex_meta(**payload):
+    return {"timestamp": "2026-09-24T09:00:00Z", "type": "session_meta", "payload": payload}
+
+
+def codex_response_user(text, second=1):
+    return {"timestamp": f"2026-09-24T09:00:{second:02d}Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
+
+
+def codex_typed(text, second=2):
+    return {"timestamp": f"2026-09-24T09:00:{second:02d}Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}}}
 
 
 def write_jsonl(path, records):
@@ -180,10 +205,87 @@ class TestParsing(RecallCase):
             self.assertEqual([m.text for m in parsed.messages], ["run the tests again"] * 2, name)
             self.assertNotEqual(parsed.messages[0].ts, parsed.messages[1].ts, name)
 
-        # Text the harness injects each turn has no event copy and is kept once.
-        injected = self.codex_root / "2026" / "09" / "23" / "rollout-injected.jsonl"
-        write_jsonl(injected, [response("environment notes", 1), response("environment notes", 2)])
-        self.assertEqual(len(session_recall.parse_codex_file(injected, self.codex_root).messages), 1)
+        # An old rollout with no typed-prompt events: both copies are kept as typed.
+        legacy = self.codex_root / "2026" / "09" / "23" / "rollout-legacy.jsonl"
+        write_jsonl(legacy, [response("run the tests again", 1), response("run the tests again", 2)])
+        self.assertEqual([m.role for m in session_recall.parse_codex_file(legacy, self.codex_root).messages], ["user", "user"])
+
+    def test_codex_injected_context_is_not_a_typed_prompt(self):
+        environment = "<environment_context>\n  <cwd>/home/dev/sprites</cwd>\n</environment_context>"
+        path = self.codex_root / "2026" / "09" / "24" / "rollout-injected.jsonl"
+        write_jsonl(path, [
+            codex_meta(id="cdx-inj", session_id="cdx-inj", cwd="/home/dev/sprites"),
+            codex_response_user(environment, 1),
+            codex_response_user("# AGENTS.md instructions for /home/dev/sprites\n\nprefer marmalade", 1),
+            codex_response_user("trim the walk cycle", 2),
+            codex_typed("trim the walk cycle", 2),
+            codex_response_user(environment, 3),
+            codex_response_user("trim the walk cycle", 4),
+            codex_typed("trim the walk cycle", 4),
+        ])
+        parsed = session_recall.parse_codex_file(path, self.codex_root)
+        self.assertEqual([m.role for m in parsed.messages], ["context", "context", "user", "user"])
+        self.assertEqual([m.text for m in parsed.messages if m.role == "user"], ["trim the walk cycle"] * 2)
+
+        self.build()
+        typed = session_recall.search(self.reader(), "environment_context cwd", role="user")[1]
+        self.assertEqual(typed, [])
+        self.assertEqual(len(session_recall.search(self.reader(), "environment_context cwd", role="context")[1]), 1)
+        self.assertEqual(len(session_recall.search(self.reader(), "walk cycle", role="user")[1]), 2)
+
+    def test_codex_prompt_with_an_image_is_one_typed_prompt(self):
+        path = self.codex_root / "2026" / "09" / "24" / "rollout-image.jsonl"
+        write_jsonl(path, [
+            {"timestamp": "2026-09-24T09:00:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "<image name=[Image #1]>"}, {"type": "input_image", "image_url": "data:..."},
+                {"type": "input_text", "text": "</image>"}, {"type": "input_text", "text": "match this palette"}]}},
+            {"timestamp": "2026-09-24T09:00:02Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [
+                {"type": "text", "text": "match this palette"}, {"type": "local_image", "path": "/home/dev/p.png"}]}}},
+        ])
+        parsed = session_recall.parse_codex_file(path, self.codex_root)
+        self.assertEqual([(m.role, m.text) for m in parsed.messages], [("user", "match this palette")])
+
+    def test_codex_rollout_without_typed_prompt_events_falls_back_to_the_shape_of_the_text(self):
+        path = self.codex_root / "2026" / "09" / "24" / "rollout-old.jsonl"
+        write_jsonl(path, [
+            codex_response_user("<environment_context>cwd</environment_context>", 1),
+            codex_response_user("<user_instructions>be brief</user_instructions>", 1),
+            codex_response_user("# AGENTS.md instructions\n\nprefer marmalade", 1),
+            codex_response_user("draw the idle pose", 2),
+        ])
+        parsed = session_recall.parse_codex_file(path, self.codex_root)
+        self.assertEqual([m.role for m in parsed.messages], ["context", "context", "context", "user"])
+
+    def test_codex_subagent_has_its_own_id_and_points_at_its_parent(self):
+        day = self.codex_root / "2026" / "09" / "24"
+        write_jsonl(day / "rollout-2026-09-24T09-00-00-thr-parent.jsonl", [
+            codex_meta(id="thr-parent", session_id="thr-parent", source="cli", cwd="/home/dev/sprites"),
+            codex_typed("plan the kumquat harvest"),
+        ])
+        write_jsonl(day / "rollout-2026-09-24T09-01-00-thr-child.jsonl", [
+            codex_meta(id="thr-child", session_id="thr-parent", source={"subagent": {"other": "guardian"}}, parent_thread_id="thr-parent", cwd="/home/dev/sprites"),
+            codex_typed("check the kumquat ladder"),
+        ])
+        write_jsonl(day / "rollout-2026-09-24T09-02-00-thr-spawned.jsonl", [
+            codex_meta(id="thr-spawned", session_id="thr-parent", source={"subagent": {"thread_spawn": {"parent_thread_id": "thr-parent", "depth": 1}}}),
+            codex_typed("count the kumquat crates"),
+        ])
+        parent, child, spawned = (session_recall.parse_codex_file(path, self.codex_root) for path in sorted(day.glob("rollout-*thr-*.jsonl")))
+        self.assertEqual((parent.session_id, parent.is_subagent, parent.parent_session_id), ("thr-parent", False, None))
+        self.assertEqual((child.session_id, child.is_subagent, child.parent_session_id), ("thr-child", True, "thr-parent"))
+        self.assertEqual((spawned.session_id, spawned.is_subagent, spawned.parent_session_id), ("thr-spawned", True, "thr-parent"))
+
+        self.build()
+        everything = session_recall.search(self.reader(), "kumquat")[1]
+        self.assertEqual(sorted(h["session_id"] for h in everything), ["thr-child", "thr-parent", "thr-spawned"])
+        own = session_recall.search(self.reader(), "kumquat", include_subagents=False)[1]
+        self.assertEqual([h["session_id"] for h in own], ["thr-parent"])
+        self.assertEqual([r["text"] for r in session_recall.show(self.reader(), "thr-parent", seq=0, context=0)], ["plan the kumquat harvest"])
+        self.assertEqual([r["text"] for r in session_recall.show(self.reader(), "thr-child", seq=0, context=0)], ["check the kumquat ladder"])
+
+    def test_codex_rollout_with_only_a_session_id_still_gets_it(self):
+        parsed = session_recall.parse_codex_file(self.codex_file, self.codex_root)
+        self.assertEqual((parsed.session_id, parsed.is_subagent), ("cdx-9", False))
 
 
 @unittest.skipUnless(session_recall.zstd_available(), "needs Python 3.14 or the zstd command")
@@ -287,6 +389,48 @@ class TestSearch(RecallCase):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("aaaa-1111-b", err)
 
+    def test_show_never_returns_another_session_when_a_refresh_lands_mid_read(self):
+        write_jsonl(self.claude_root / "-home-dev-swap" / "alpha.jsonl", [claude_user("alpha talks about hinges")])
+        self.build()
+        reader = self.reader()
+        real_find = session_recall.find_sessions
+
+        def find_then_refresh(connection, session_id):
+            found = real_find(connection, session_id)
+            # Another process replaces alpha with beta; beta takes alpha's row number.
+            (self.claude_root / "-home-dev-swap" / "alpha.jsonl").unlink()
+            write_jsonl(self.claude_root / "-home-dev-swap" / "beta.jsonl", [claude_user("beta talks about gaskets")])
+            self.build()
+            return found
+
+        with mock.patch.object(session_recall, "find_sessions", find_then_refresh):
+            rows = session_recall.show(reader, "alpha", seq=0, context=0)
+        self.assertEqual([(r["session_id"], r["text"]) for r in rows], [("alpha", "alpha talks about hinges")])
+        self.assertEqual([r["session_id"] for r in session_recall.show(reader, "beta", seq=0, context=0)], ["beta"])
+        self.assertEqual(session_recall.show(reader, "alpha", seq=0, context=0), [])
+
+    def test_tool_names_are_searchable(self):
+        connection = self.reader()
+        by_name = session_recall.search(connection, "Bash", role="tool_use")[1]
+        self.assertEqual([(h["tool"], h["session_id"]) for h in by_name], [("Bash", "aaaa-1111")])
+        self.assertEqual(len(session_recall.search(connection, "gizmo", role="tool_use")[1]), 1)
+        self.assertEqual(len(session_recall.search(connection, "tool:exec", raw=True)[1]), 1)
+
+    def test_tool_names_stay_searchable_and_consistent_across_refreshes(self):
+        changed = self.claude_root / "-home-dev-widgets" / "aaaa-1111.jsonl"
+        write_jsonl(changed, [claude_assistant([{"type": "tool_use", "name": "Grep", "input": {"pattern": "sprocket"}}])])
+        self.build()
+        connection = self.reader()
+        self.assertEqual(session_recall.search(connection, "Bash", role="tool_use")[1], [])
+        self.assertEqual(len(session_recall.search(connection, "Grep", role="tool_use")[1]), 1)
+        changed.unlink()
+        self.build()
+        connection = self.reader()
+        self.assertEqual(session_recall.search(connection, "Grep")[1], [])
+        writer = sqlite3.connect(str(self.db))
+        self.addCleanup(writer.close)
+        writer.execute("INSERT INTO messages_fts(messages_fts, rank) VALUES ('integrity-check', 1)")
+
     def test_sql_reads_and_cannot_write_a_copy_elsewhere(self):
         connection = self.reader()
         self.assertEqual(session_recall.run_sql(connection, "SELECT count(*) AS n FROM sessions", 5), [{"n": 4}])
@@ -330,6 +474,7 @@ class TestRefresh(RecallCase):
         self.assertEqual(session_recall.search(connection, "turnips")[1], [])
         self.assertEqual(connection.execute("SELECT count(*) FROM files").fetchone()[0], 3)
 
+    @NEEDS_WORKERS
     def test_many_changed_files_go_through_the_process_pool(self):
         for number in range(session_recall.INLINE_PARSE_LIMIT + 3):
             write_jsonl(self.claude_root / "-home-dev-bulk" / f"bulk-{number}.jsonl", [claude_user(f"bulk note {number} about rhubarb")])
@@ -351,6 +496,40 @@ class TestRefresh(RecallCase):
         self.assertEqual(counts["files_indexed"], 4 + session_recall.INLINE_PARSE_LIMIT + 3)
         self.assertEqual(counts["files_failed"], 0)
         self.assertIn("continuing in one process", err.getvalue())
+
+    def test_workers_that_cannot_start_fall_back_to_one_process(self):
+        for number in range(session_recall.INLINE_PARSE_LIMIT + 3):
+            write_jsonl(self.claude_root / "-home-dev-bulk" / f"bulk-{number}.jsonl", [claude_user(f"bulk note {number} about rhubarb")])
+        wanted = 4 + session_recall.INLINE_PARSE_LIMIT + 3
+        # A sandbox that forbids the worker start-up socket raises PermissionError
+        # from submit(); one that forbids processes can raise from the constructor.
+        for target, name in ((session_recall.ProcessPoolExecutor, "submit"), (session_recall, "ProcessPoolExecutor")):
+            err = io.StringIO()
+            with mock.patch.object(target, name, side_effect=PermissionError(13, "Permission denied")), contextlib.redirect_stderr(err):
+                counts = self.build(full=True)
+            self.assertEqual((counts["files_indexed"], counts["files_failed"]), (wanted, 0), name)
+            self.assertIn("continuing in one process", err.getvalue(), name)
+        self.assertEqual(len(session_recall.search(self.reader(), "rhubarb", limit=50)[1]), session_recall.INLINE_PARSE_LIMIT + 3)
+
+    def test_an_index_from_an_older_layout_is_rebuilt(self):
+        self.db.parent.mkdir(parents=True)
+        old = sqlite3.connect(str(self.db))
+        old.executescript(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL);"
+            "CREATE TABLE sessions (session_pk INTEGER PRIMARY KEY, session_id TEXT NOT NULL, path TEXT NOT NULL UNIQUE);"
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_pk INTEGER NOT NULL, seq INTEGER NOT NULL, ts TEXT, role TEXT NOT NULL, tool TEXT, text TEXT NOT NULL);"
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='id');"
+            "INSERT INTO meta VALUES ('refreshed_at', '99999999999');"
+            "INSERT INTO sessions VALUES (1, 'stale', '/gone.jsonl');"
+            "INSERT INTO messages VALUES (1, 1, 0, NULL, 'user', NULL, 'zeppelin from the old layout');"
+            "INSERT INTO messages_fts(rowid, text) VALUES (1, 'zeppelin from the old layout');"
+        )
+        old.commit()
+        old.close()
+        code, out, _ = self.run_cli("search", "Bash", "--role", "tool_use")
+        self.assertEqual((code, json.loads(out.splitlines()[0])["hits"]), (0, 1))
+        self.assertEqual(session_recall.search(self.reader(), "zeppelin")[1], [])
 
     def test_a_missing_root_is_not_an_error(self):
         counts = session_recall.build(self.db, self.claude_root, self.tmp / "no-such-folder", workers=1)
@@ -415,6 +594,7 @@ class TestRefresh(RecallCase):
     def test_workers_do_not_inherit_the_lock(self):
         self.assertNotEqual(session_recall._pool_context().get_start_method(), "fork")
 
+    @NEEDS_WORKERS
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
     def test_killing_a_refresh_releases_the_lock_and_stops_its_workers(self):
         # A named pipe posing as a transcript: the worker that opens it waits
@@ -486,6 +666,27 @@ class TestCommandLine(RecallCase):
         _, out, _ = self.run_cli("search", "kumquats", "--max-age", "0")
         self.assertEqual(json.loads(out.splitlines()[0])["hits"], 1)
 
+    def test_a_folder_the_index_has_not_seen_is_indexed_though_another_was_just_refreshed(self):
+        self.run_cli("search", "teal")
+        other_root = self.tmp / "other-claude"
+        write_jsonl(other_root / "-home-dev-second" / "eeee-5555.jsonl", [claude_user("a note about quinces")])
+
+        def search_other(*extra):
+            out, err = io.StringIO(), io.StringIO()
+            argv = ["search", "quinces", "--db", str(self.db), "--claude-root", str(other_root), "--codex-root", str(self.tmp / "none"), *extra]
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                session_recall.main(argv)
+            return json.loads(out.getvalue().splitlines()[0])["hits"]
+
+        self.assertEqual(search_other(), 1)
+        # Each folder keeps its own age: a new transcript under the second one
+        # waits for --max-age like any other, and the first folder is not re-read for it.
+        write_jsonl(other_root / "-home-dev-second" / "ffff-6666.jsonl", [claude_user("more about quinces")])
+        self.assertEqual(search_other(), 1)
+        self.assertEqual(search_other("--max-age", "0"), 2)
+        _, out, _ = self.run_cli("search", "teal")
+        self.assertEqual(json.loads(out.splitlines()[0])["hits"], 1)
+
     def test_no_refresh_searches_the_index_as_it_is(self):
         self.run_cli("refresh")
         write_jsonl(self.claude_root / "-home-dev-new" / "dddd-4444.jsonl", [claude_user("a note about kumquats")])
@@ -528,7 +729,7 @@ class TestCommandLine(RecallCase):
         with mock.patch.object(session_recall, "FIRST_BUILD_WAIT_SECONDS", 0.3):
             code, out, err = self.run_cli("search", "teal palette")
         self.assertEqual((code, out), (1, ""))
-        self.assertIn("still building", err)
+        self.assertIn("still indexing", err)
 
         threading.Timer(0.4, lambda: fcntl.flock(held, fcntl.LOCK_UN)).start()
         with mock.patch.object(session_recall, "FIRST_BUILD_WAIT_SECONDS", 10.0):

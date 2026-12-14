@@ -154,6 +154,21 @@ are there.
 - **A refresh prunes only under the folders it listed.** Otherwise two
   configuration folders sharing the default index delete each other's
   sessions, and a folder that is unmounted for a moment loses its own.
+- **Codex records a typed prompt twice and injected text once.** A user-role
+  `response_item` is a typed prompt only when a `UserMessage` event with the
+  same text confirms it; everything else in that role (environment context,
+  AGENTS.md, plugin lists, a guardian subagent's brief) is indexed as
+  `context`. On one machine 578 of 788 user-role records were injected.
+  `session_meta.id` is the thread and `session_id` the root thread, which a
+  subagent shares with its parent: index by `id`.
+- **Change what is indexed, raise `SCHEMA_VERSION`.** An index from another
+  layout is emptied and rebuilt at the next refresh. The full-text table
+  mirrors `messages(tool, text)`; its `'delete'` rows must carry both.
+- **Freshness is per transcript folder**, not per index, or a busy folder
+  keeps a second one stale for ever.
+- **Worker start-up can fail with a plain `PermissionError`** (a sandbox
+  that forbids the forkserver socket), not only `BrokenProcessPool`. Both
+  fall back to one process. Tests that need real workers skip there.
 - **`sql` is fenced twice:** the statement must start with `SELECT` or
   `WITH`, and an authorizer denies everything but reads. The read-only
   connection alone lets `VACUUM INTO` write a full copy of the index

@@ -64,23 +64,39 @@ unchanged for phrase and NEAR queries.
 | The first 2,000 characters of each tool result | The rest of long tool output |
 | Compaction summaries | |
 | Subagent transcripts, linked to their parent session | |
+| In Codex sessions, text the harness adds in your name (environment context, AGENTS.md, a subagent's brief), as role `context` | |
 
 Each session's title, working directory and timestamps are stored beside its
 messages and come back with every hit. Full-text search covers the message
-text; narrow by the rest with `--project`, `--since`, `--until` or `sql`.
+text and tool names; narrow by the rest with `--project`, `--since`,
+`--until` or `sql`.
+
+`--role user` means what a person typed. In a Codex session that is a prompt
+Codex recorded as typed; the same transcript also holds user-role records
+the harness wrote, and those are indexed as `context` so they cannot pass
+for something you said. An older Codex rollout that has no typed-prompt
+records is judged by the shape of the text instead (a leading tag or an
+AGENTS.md header is `context`, the rest `user`), which is a best guess. A
+Codex subagent is indexed under its own thread id, with its parent's id
+beside it.
 
 Sources: `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`) and
 `~/.codex/sessions` (or `$CODEX_HOME/sessions`). Whichever exists is used.
 
-On one machine with 4,288 transcripts (24 GB on disk, six months of daily
-use), the index is 0.8 GB after a full build and about 1 GB in daily use. A
-full build takes 17 seconds, a search 0.05 seconds, and a refresh 0.1 seconds
-when nothing changed. A transcript that changed is read again from its start,
-so a refresh that picks up four sessions in progress took 0.3 seconds.
+On one machine with 4,400 transcripts (24 GB on disk, six months of daily
+use), the index is 0.9 GB after a full build and about 1 GB in daily use. A
+full build took 17 to 36 seconds depending on what else the machine was
+doing, a search under 0.1 seconds, and a refresh 0.1 seconds when nothing
+changed. A transcript that changed is read again from its start, so a
+refresh that picks up a few sessions in progress took 0.3 to 0.5 seconds.
 
 Two configuration folders (two `CLAUDE_CONFIG_DIR`s, say) can share one
 index: a refresh only removes transcripts that are gone from the folders it
-was pointed at.
+was pointed at, and each folder has its own age, so one that the index has
+not seen, or not lately, is read however recently another was refreshed.
+
+An index written by an earlier layout of this tool is emptied and rebuilt at
+the next refresh.
 
 ## Privacy
 

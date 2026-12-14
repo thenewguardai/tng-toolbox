@@ -99,9 +99,12 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_pk, seq);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    text, content='messages', content_rowid='id', tokenize='porter unicode61'
+    tool, text, content='messages', content_rowid='id', tokenize='porter unicode61'
 );
 """
+# Raise when the tables or what goes into them change: an index written by
+# another layout is emptied and rebuilt at the next refresh.
+SCHEMA_VERSION = "2"
 
 
 class ZstdUnavailable(Exception):
@@ -112,7 +115,7 @@ class ZstdUnavailable(Exception):
 class Message:
     seq: int
     ts: Optional[str]
-    role: str  # user | assistant | tool_use | tool_result | summary
+    role: str  # user | assistant | tool_use | tool_result | summary | context
     tool: Optional[str]
     text: str
 
@@ -273,29 +276,17 @@ def parse_codex_file(path: Path, root: Path) -> ParsedSession:
         is_subagent=False,
         project=None,
     )
-    # A typed prompt is recorded twice, as a response_item and as a completed
-    # UserMessage event, in either order. Each copy cancels one copy from the
-    # other record kind, so a prompt typed twice is still two messages.
-    # response_item text that repeats with no event copy is text the harness
-    # injects every turn, and is kept once.
-    unmatched = {"response": Counter(), "event": Counter()}  # type: Dict[str, Counter]
-    seen_response_text = set()
-
-    def is_new_user_text(text: str, kind: str) -> bool:
-        other = "event" if kind == "response" else "response"
-        if unmatched[other][text] > 0:
-            unmatched[other][text] -= 1
-            return False
-        if kind == "response":
-            if text in seen_response_text:
-                return False
-            seen_response_text.add(text)
-        unmatched[kind][text] += 1
-        return True
-
-    def add(ts: Optional[str], role: str, tool: Optional[str], text: str, limit: int) -> None:
-        if text.strip():
-            parsed.messages.append(Message(len(parsed.messages), ts, role, tool, _clip(text, limit)))
+    # What the person typed is a completed UserMessage event. The same text
+    # also arrives as a user-role response_item, and so does everything the
+    # harness injects in the person's name (environment context, AGENTS.md,
+    # plugin lists, a subagent's brief). So a response_item is a typed prompt
+    # only when an event confirms it; the rest is kept as "context", where it
+    # can be searched without passing for something the person said.
+    entries = []  # type: List[List[Any]]  # [ts, role, tool, text, limit]
+    unconfirmed = {}  # type: Dict[str, List[int]]  # text -> entries waiting for their event
+    events_ahead = Counter()  # type: Counter  # events kept before their response_item copy
+    saw_typed_event = False
+    saw_meta = False
 
     for record in _iter_json_lines(path, None):
         payload = record.get("payload")
@@ -304,45 +295,106 @@ def parse_codex_file(path: Path, root: Path) -> ParsedSession:
         ts = record.get("timestamp") if isinstance(record.get("timestamp"), str) else None
         kind = record.get("type")
         if kind == "session_meta":
-            if isinstance(payload.get("session_id"), str):
-                parsed.session_id = payload["session_id"]
             if isinstance(payload.get("cwd"), str):
                 parsed.cwd = payload["cwd"]
                 parsed.project = payload["cwd"]
+            if not saw_meta:  # the file's own header; later ones are copied history
+                saw_meta = True
+                _apply_codex_identity(parsed, payload)
             continue
         if kind == "turn_context" and isinstance(payload.get("cwd"), str):
             parsed.cwd = payload["cwd"]
             parsed.project = payload["cwd"]
             continue
         if kind == "event_msg":
-            # What the person typed arrives as a completed UserMessage item; the
-            # response_item user records mostly carry text the harness injected.
             item = payload.get("item")
             if payload.get("type") == "item_completed" and isinstance(item, dict) and item.get("type") == "UserMessage":
-                typed = _flatten_blocks(item.get("content"))
-                if is_new_user_text(typed, "event"):
-                    add(ts, "user", None, typed, PROSE_LIMIT)
+                saw_typed_event = True
+                typed = _codex_prompt_text(item.get("content"))
+                waiting = unconfirmed.get(typed)
+                if waiting:
+                    entries[waiting.pop(0)][1] = "user"
+                else:
+                    entries.append([ts, "user", None, typed, PROSE_LIMIT])
+                    events_ahead[typed] += 1
             continue
         if kind != "response_item":
             continue
         item_type = str(payload.get("type", ""))
         if item_type == "message":
             role = payload.get("role")
-            text = _flatten_blocks(payload.get("content"))
             if role == "user":
-                if is_new_user_text(text, "response"):
-                    add(ts, "user", None, text, PROSE_LIMIT)
+                text = _codex_prompt_text(payload.get("content"))
+                if events_ahead[text] > 0:
+                    events_ahead[text] -= 1
+                else:
+                    unconfirmed.setdefault(text, []).append(len(entries))
+                    entries.append([ts, "unconfirmed", None, text, PROSE_LIMIT])
             elif role == "assistant":
-                add(ts, "assistant", None, text, PROSE_LIMIT)
+                entries.append([ts, "assistant", None, _flatten_blocks(payload.get("content")), PROSE_LIMIT])
         elif item_type.endswith("_call"):
             raw_input = payload.get("input", payload.get("arguments", ""))
             text = raw_input if isinstance(raw_input, str) else json.dumps(raw_input, ensure_ascii=False)
-            add(ts, "tool_use", str(payload.get("name") or item_type), text, TOOL_INPUT_LIMIT)
+            entries.append([ts, "tool_use", str(payload.get("name") or item_type), text, TOOL_INPUT_LIMIT])
         elif item_type.endswith("_call_output"):
             output = payload.get("output")
             text = output if isinstance(output, str) else _flatten_blocks(output)
-            add(ts, "tool_result", None, text, TOOL_RESULT_LIMIT)
+            entries.append([ts, "tool_result", None, text, TOOL_RESULT_LIMIT])
+
+    context_seen = set()
+    for ts, role, tool, text, limit in entries:
+        if not text.strip():
+            continue
+        if role == "unconfirmed":
+            # A rollout with no typed-prompt events at all is an older format:
+            # there the shape of the text is all there is to go on.
+            role = "context" if saw_typed_event or _looks_injected(text) else "user"
+        if role == "context":
+            if text in context_seen:  # the same block is injected every turn
+                continue
+            context_seen.add(text)
+        parsed.messages.append(Message(len(parsed.messages), ts, role, tool, _clip(text, limit)))
     return parsed
+
+
+_IMAGE_WRAPPER = re.compile(r"\s*</?image\b[^>]*>\s*$")
+
+
+def _codex_prompt_text(content: Any) -> str:
+    """A Codex user message as text, without the tags Codex wraps around an attached image,
+    so the response_item copy and the event copy of one prompt compare equal."""
+    if isinstance(content, list):
+        content = [
+            block
+            for block in content
+            if not (isinstance(block, dict) and isinstance(block.get("text"), str) and _IMAGE_WRAPPER.match(block["text"]))
+        ]
+    return _flatten_blocks(content).strip()
+
+
+def _looks_injected(text: str) -> bool:
+    stripped = text.lstrip()
+    return bool(re.match(r"<[A-Za-z_][\w:-]*", stripped)) or stripped.startswith("# AGENTS.md instructions")
+
+
+def _apply_codex_identity(parsed: ParsedSession, meta: Dict[str, Any]) -> None:
+    """`id` names this thread; `session_id` names the root thread, which a
+    subagent shares with its parent. Older rollouts have only `session_id`."""
+    thread_id = meta.get("id") if isinstance(meta.get("id"), str) else None
+    root_id = meta.get("session_id") if isinstance(meta.get("session_id"), str) else None
+    if thread_id or root_id:
+        parsed.session_id = str(thread_id or root_id)
+    source = meta.get("source")
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    parent = meta.get("parent_thread_id") if isinstance(meta.get("parent_thread_id"), str) else None
+    if parent is None and isinstance(subagent, dict) and isinstance(subagent.get("thread_spawn"), dict):
+        spawned_from = subagent["thread_spawn"].get("parent_thread_id")
+        parent = spawned_from if isinstance(spawned_from, str) else None
+    if parent is None and root_id and root_id != parsed.session_id:
+        parent = root_id
+    if subagent is not None or parent is not None:
+        parsed.is_subagent = True
+        parsed.parent_session_id = parent
 
 
 def _parse_job(job: Tuple[str, str, str]) -> ParsedSession:
@@ -402,9 +454,28 @@ def connect(db_path: Path, read_only: bool = False) -> sqlite3.Connection:
         db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         _create_owner_only(str(db_path))
         connection = sqlite3.connect(str(db_path), timeout=30)
+        if _schema_version(connection) not in (None, SCHEMA_VERSION):
+            connection.executescript(
+                "DROP TABLE IF EXISTS messages_fts; DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS sessions;"
+                " DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS meta;"
+            )
         connection.executescript(SCHEMA)
+        connection.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+        connection.commit()
     connection.row_factory = sqlite3.Row
     return connection
+
+
+def _schema_version(connection: sqlite3.Connection) -> Optional[str]:
+    """None for a file with no index in it yet; "1" for the first layout, which did not record one."""
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'").fetchone() is None:
+        return None
+    row = connection.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    return str(row[0]) if row else "1"
+
+
+def _root_key(source: str, root: str) -> str:
+    return f"refreshed_at:{source}:{root}"
 
 
 def _acquire(lock: IO[str], wait_seconds: float) -> bool:
@@ -450,8 +521,8 @@ def _delete_session_rows(connection: sqlite3.Connection, path: str) -> None:
     old = connection.execute("SELECT session_pk FROM sessions WHERE path = ?", (path,)).fetchone()
     if old is not None:
         connection.execute(
-            "INSERT INTO messages_fts(messages_fts, rowid, text) "
-            "SELECT 'delete', id, text FROM messages WHERE session_pk = ?",
+            "INSERT INTO messages_fts(messages_fts, rowid, tool, text) "
+            "SELECT 'delete', id, tool, text FROM messages WHERE session_pk = ?",
             (old["session_pk"],),
         )
         connection.execute("DELETE FROM messages WHERE session_pk = ?", (old["session_pk"],))
@@ -487,7 +558,7 @@ def store(connection: sqlite3.Connection, parsed: ParsedSession) -> None:
             ((session_pk, m.seq, m.ts, m.role, m.tool, m.text) for m in parsed.messages),
         )
         connection.execute(
-            "INSERT INTO messages_fts(rowid, text) SELECT id, text FROM messages WHERE session_pk = ?",
+            "INSERT INTO messages_fts(rowid, tool, text) SELECT id, tool, text FROM messages WHERE session_pk = ?",
             (session_pk,),
         )
         connection.execute(
@@ -553,7 +624,8 @@ def build(
         # Only under a folder that was listed just now: an index shared by two
         # configuration folders keeps both, and a folder that is missing for
         # the moment (unmounted, renamed) keeps what was indexed from it.
-        listed = [os.path.join(root, "") for _, root in scanned_roots(claude_root, codex_root)]
+        roots = scanned_roots(claude_root, codex_root)
+        listed = [os.path.join(root, "") for _, root in roots]
         with connection:
             for path in set(known) - seen_paths:
                 if any(path.startswith(root) for root in listed):
@@ -562,11 +634,8 @@ def build(
 
         started = time.monotonic()
 
-        stored_paths = set()
-
         def keep(parsed: ParsedSession) -> None:
             store(connection, parsed)
-            stored_paths.add(parsed.path)
             counts["files_indexed"] += 1
             counts["messages"] += len(parsed.messages)
             if counts["files_indexed"] % 250 == 0:
@@ -588,6 +657,9 @@ def build(
             parse_inline(job for _, job in jobs)
         else:
 
+            settled = set()  # paths stored or given up on, so the fallback does not repeat them
+            paths = {}  # type: Dict[Future[ParsedSession], str]
+
             def collect(done: Iterable["Future[ParsedSession]"]) -> None:
                 for future in done:
                     try:
@@ -596,6 +668,7 @@ def build(
                         raise
                     except Exception as error:
                         failed(error)
+                    settled.add(paths.pop(future))
 
             # A bounded window keeps parsed-but-unwritten sessions from piling up in memory.
             window = workers * 2
@@ -608,28 +681,37 @@ def build(
                 ) as pool:
                     pending = set()
                     for _, job in jobs:
-                        pending.add(pool.submit(_parse_job, job))
+                        future = pool.submit(_parse_job, job)
+                        paths[future] = job[1]
+                        pending.add(future)
                         if len(pending) >= window:
                             done, pending = wait(pending, return_when=FIRST_COMPLETED)
                             collect(done)
                     collect(pending)
-            except BrokenProcessPool:
-                # Worker processes could not start or died (low memory, a sandbox
-                # that forbids them): finish in this process, slower but complete.
-                print("note: parallel indexing failed; continuing in one process", file=sys.stderr, flush=True)
-                parse_inline(job for _, job in jobs if job[1] not in stored_paths)
+            except (BrokenProcessPool, OSError) as error:
+                # Worker processes could not start or died: low memory, or a
+                # sandbox that forbids them (there the failure is a plain
+                # PermissionError from the first submit). Finish in this
+                # process, slower but complete.
+                print(f"note: parallel indexing failed ({error!r}); continuing in one process", file=sys.stderr, flush=True)
+                parse_inline(job for _, job in jobs if job[1] not in settled)
         if counts["files_indexed"] > 500:
             connection.execute("INSERT INTO messages_fts(messages_fts) VALUES ('optimize')")
-        connection.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('refreshed_at', ?)", (str(time.time()),)
-        )
+        # One time for the index and one for each folder listed just now: a
+        # folder this index has not seen, or has not seen lately, is stale
+        # however recently another one was refreshed.
+        finished = str(time.time())
+        for key in ["refreshed_at"] + [_root_key(source, root) for source, root in roots]:
+            connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, finished))
         connection.commit()
         connection.close()
     return counts
 
 
-def seconds_since_refresh(db_path: Path) -> Optional[float]:
-    """None when there is no usable index yet."""
+def seconds_since_refresh(db_path: Path, roots: Optional[List[Tuple[str, str]]] = None) -> Optional[float]:
+    """Seconds since the least recently refreshed of `roots` (as scanned_roots
+    gives them), or since any refresh when no roots are given. None when there
+    is no usable index yet, or one of the roots has never been indexed."""
     if not db_path.exists():
         return None
     try:
@@ -637,12 +719,17 @@ def seconds_since_refresh(db_path: Path) -> Optional[float]:
     except sqlite3.Error:
         return None
     try:
-        row = connection.execute("SELECT value FROM meta WHERE key = 'refreshed_at'").fetchone()
+        if _schema_version(connection) != SCHEMA_VERSION:
+            return None
+        times = dict(connection.execute("SELECT key, value FROM meta WHERE key LIKE 'refreshed_at%'").fetchall())
     except sqlite3.Error:
         return None
     finally:
         connection.close()
-    return None if row is None else max(0.0, time.time() - float(row[0]))
+    keys = [_root_key(source, root) for source, root in roots] if roots else ["refreshed_at"]
+    if any(key not in times for key in keys):
+        return None
+    return max(0.0, time.time() - min(float(times[key]) for key in keys))
 
 
 def plain_query(text: str, match_all: bool) -> str:
@@ -684,7 +771,7 @@ def search(
     statement = (
         "SELECT s.session_id, s.parent_session_id, s.source, s.project, s.cwd, s.title, s.is_subagent,"
         " m.seq, m.ts, m.role, m.tool,"
-        " snippet(messages_fts, 0, '>>', '<<', ' ... ', 40) AS snippet"
+        " snippet(messages_fts, 1, '>>', '<<', ' ... ', 40) AS snippet"
         " FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid"
         " JOIN sessions s ON s.session_pk = m.session_pk"
         f" WHERE {' AND '.join(filters)} ORDER BY bm25(messages_fts) LIMIT ?"
@@ -723,20 +810,29 @@ def find_sessions(connection: sqlite3.Connection, session_id: str) -> List[Dict[
 def show(connection: sqlite3.Connection, session_id: str, seq: int, context: int) -> List[Dict[str, Any]]:
     """Messages around one hit. The session may be named by the start of its id,
     as long as only one session's id starts that way."""
-    sessions = find_sessions(connection, session_id)
-    if not sessions:
-        return []
-    if len({session["session_id"] for session in sessions}) > 1:
-        raise AmbiguousSession(sessions)
-    marks = ",".join("?" for _ in sessions)
-    rows = connection.execute(
-        "SELECT s.session_id, s.project, s.path, m.seq, m.ts, m.role, m.tool, m.text FROM messages m"
-        " JOIN sessions s ON s.session_pk = m.session_pk"
-        f" WHERE s.session_pk IN ({marks}) AND m.seq BETWEEN ? AND ?"
-        " ORDER BY s.session_pk, m.seq",
-        [session["session_pk"] for session in sessions] + [seq - context, seq + context],
-    ).fetchall()
-    return [dict(row) for row in rows]
+    # One read transaction for both steps: a refresh that lands in between
+    # can delete this session and hand its row number to another one.
+    own_transaction = not connection.in_transaction
+    if own_transaction:
+        connection.execute("BEGIN")
+    try:
+        sessions = find_sessions(connection, session_id)
+        if not sessions:
+            return []
+        if len({session["session_id"] for session in sessions}) > 1:
+            raise AmbiguousSession(sessions)
+        marks = ",".join("?" for _ in sessions)
+        rows = connection.execute(
+            "SELECT s.session_id, s.project, s.path, m.seq, m.ts, m.role, m.tool, m.text FROM messages m"
+            " JOIN sessions s ON s.session_pk = m.session_pk"
+            f" WHERE s.session_pk IN ({marks}) AND m.seq BETWEEN ? AND ?"
+            " ORDER BY s.session_pk, m.seq",
+            [session["session_pk"] for session in sessions] + [seq - context, seq + context],
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        if own_transaction:
+            connection.execute("ROLLBACK")
 
 
 # What a statement given to `sql` may do: read. The read-only connection
@@ -795,11 +891,11 @@ def _refresh_if_stale(arguments: argparse.Namespace, db_path: Path) -> bool:
     """Bring the index up to date when it is old. False when there is no finished index to search."""
     if arguments.no_refresh:
         return True
-    age = seconds_since_refresh(db_path)
+    age = seconds_since_refresh(db_path, scanned_roots(_claude_root(arguments), _codex_root(arguments)))
     if age is not None and age < arguments.max_age:
         return True
     if age is None:
-        print("building the session index for the first time; this can take a minute", file=sys.stderr, flush=True)
+        print("indexing these sessions for the first time; this can take a minute", file=sys.stderr, flush=True)
     try:
         # A first build by another session is waited for: searching a
         # half-built index would report "not found" for things that are there.
@@ -823,7 +919,7 @@ def _refresh_if_stale(arguments: argparse.Namespace, db_path: Path) -> bool:
     if counts["skipped_locked"]:
         if age is None:
             print(
-                "error: another session is still building the index for the first time; try again in a minute",
+                "error: another session is still indexing these sessions for the first time; try again in a minute",
                 file=sys.stderr,
             )
             return False
@@ -863,7 +959,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     search_parser.add_argument("--project", help="part of the project folder or working directory")
     search_parser.add_argument("--since", help="ISO date or timestamp, inclusive")
     search_parser.add_argument("--until", help="ISO date or timestamp, exclusive")
-    search_parser.add_argument("--role", choices=["user", "assistant", "tool_use", "tool_result", "summary"])
+    search_parser.add_argument("--role", choices=["user", "assistant", "tool_use", "tool_result", "summary", "context"])
     search_parser.add_argument("--no-subagents", action="store_true")
     search_parser.add_argument("--limit", type=int, default=10)
     _add_common(search_parser)
@@ -932,7 +1028,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 summary[table] = connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             span = connection.execute("SELECT min(first_ts), max(last_ts) FROM sessions").fetchone()
             summary["first_message"], summary["last_message"] = span[0], span[1]
-            age = seconds_since_refresh(db_path)
+            age = seconds_since_refresh(db_path, scanned_roots(_claude_root(arguments), _codex_root(arguments)))
             summary["seconds_since_refresh"] = None if age is None else round(age)
             print(json.dumps(summary))
     except AmbiguousSession as error:
