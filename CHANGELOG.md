@@ -4,7 +4,7 @@ All notable changes to tng-toolbox plugins are documented here. Each plugin trac
 
 ## session-recall
 
-### 0.1.0 (2026-12-08)
+### 0.1.0 (2026-12-14)
 
 First release. A skill and a local full-text index for finding what was
 said, decided or run in past Claude Code and Codex sessions, built after a
