@@ -5,7 +5,7 @@ Where tng-toolbox is headed. The collection focuses on **provenance, transparenc
 ## Shipped
 
 - **chronicle** v0.2.0 — git-notes provenance for AI conversations
-- **pii-guard** v0.1.0: refuse tool calls that would send the user's personal details to an outside service
+- **pii-guard** v0.2.0: refuse tool calls that would send the user's personal details to an outside service
 - **session-recall** v0.1.0: a skill and a local full-text index for recalling what past Claude Code and Codex sessions said, decided or ran
 - **copilot** v0.3.0 — delegate work to GitHub Copilot CLI from Claude Code (review, adversarial-review, plan, rescue with `--wait`/`--background`, session continuity (`--continue`/`--resume`/`--name`), `--effort`, fine-grained `--allow-tool`/`--deny-tool` patterns, rescue subagent, opt-in Stop review gate, SessionEnd cleanup) — surface mirrors openai/codex-plugin-cc
 
@@ -216,6 +216,12 @@ its endpoints in `userConfig`.
 - **Run-time sources beyond git.** A program that reads an address from a
   config file or database at run time is not seen. Option: a `sources` list of
   files whose reads, in a command that also makes a request, count as a value.
+- **A broken config file.** The guard fails closed since v0.2.0, but a config
+  that cannot be parsed is still ignored with a note on stderr, which leaves
+  only the detected emails protected. Decide whether that should refuse too.
+- **Its own tests.** The guard refuses `python3 -m unittest` on its own test
+  file, because the sample commands in it look like a program that sends an
+  identity.
 - **A per-call override for non-Bash tools**, if `allow_tools` and
   `allow_paths` prove too coarse in practice.
 

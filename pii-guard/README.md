@@ -13,7 +13,9 @@ anthropic.com), 15 times as a query parameter. A second business address and
 the full name went to SEC EDGAR the same way. A rule in a prompt is advice; a
 hook is a check that runs every time.
 
-Stdlib Python 3.8+, no dependencies, about 40 ms per checked call.
+Stdlib Python 3.8+, no dependencies, about 40 ms per checked call. `python3`
+must be on your `PATH`: without it the guard cannot run, and it then
+[refuses every call it would check](#when-the-guard-itself-fails).
 
 ## Install
 
@@ -130,9 +132,27 @@ To send anyway: `PII_GUARD=allow` anywhere in a Bash command. Other tools have
 no per-call override; add the tool to `allow_tools` or the file to
 `allow_paths`.
 
-Problems reading the hook input fail open: a guard that wedges a session is
-worse than none. A config file that cannot be parsed is reported on stderr and
-ignored, and the detected emails stay protected.
+## When the guard itself fails
+
+Since 0.2.0 a call the guard could not check is refused:
+
+- `python3` or the script is missing, the script crashes, or it times out. This
+  uses the hook option `"onFailure": "block"`, which needs Claude Code 2.1.295
+  or later. Older versions ignore it and let the call through.
+- The guard hits a bug of its own while checking a call. The denial says so and
+  names the error type.
+
+The first kind stops every shell command, file edit, web fetch, web search and
+MCP call until it is fixed. To turn the guard off in the meantime, run this in
+an ordinary terminal, then `/reload-plugins` or a new session:
+
+```bash
+claude plugin disable pii-guard@tng-toolbox
+```
+
+Two problems do not refuse calls: hook input that is not valid JSON, and a
+config file that cannot be parsed, which is reported on stderr and ignored
+while the detected emails stay protected.
 
 ## Limits
 

@@ -1399,18 +1399,31 @@ def main() -> int:
     try:
         config = load_config(cwd)
         problem = problem_for(tool, tool_input, cwd, config)
-    except Exception as error:  # noqa: BLE001 - a guard bug must not wedge the session
-        print(f"pii-guard: internal error, call allowed: {error!r}", file=sys.stderr)
-        return 0
+    except Exception as error:  # noqa: BLE001 - an unchecked call must not go out
+        return deny(failure_reason(tool, error))
     if problem is None:
         return 0
     labels, hosts = problem
+    return deny(deny_reason(tool, labels, hosts, config))
+
+
+def failure_reason(tool: str, error: Exception) -> str:
+    # The type only: the message can quote the call, protected values included.
+    return (
+        f"Refused by pii-guard: it failed while checking this {tool} call "
+        f"({type(error).__name__}), so the call was not checked. This is a bug in "
+        "the guard, not a finding about the call. Tell the user; they can turn the "
+        "guard off with `claude plugin disable pii-guard@tng-toolbox`."
+    )
+
+
+def deny(reason: str) -> int:
     json.dump(
         {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": deny_reason(tool, labels, hosts, config),
+                "permissionDecisionReason": reason,
             }
         },
         sys.stdout,
