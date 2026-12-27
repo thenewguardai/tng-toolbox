@@ -58,9 +58,11 @@ configured `contact`, or nothing.
 Put PII_GUARD=allow in a Bash command to send anyway, for a request the user
 asked for in so many words. Other tools have no per-call override: the user
 adds the tool to `allow_tools` or the file to `allow_paths` (globs).
-Anything that goes wrong reading the input fails open: this guard must never
-wedge a session. A config file that cannot be read is reported on stderr and
-ignored, so detected values stay protected.
+A call this guard fails to check is refused: an internal error denies it, and
+the hook entry sets "onFailure": "block" for a missing script, a crash or a
+timeout. Two things do not refuse: input that is not valid JSON, and a config
+file that cannot be read, which is reported on stderr and ignored, so detected
+values stay protected.
 
 Run `pii-guard.py --check` to print what it loaded, with values masked.
 
