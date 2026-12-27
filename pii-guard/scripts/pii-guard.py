@@ -58,9 +58,11 @@ configured `contact`, or nothing.
 Put PII_GUARD=allow in a Bash command to send anyway, for a request the user
 asked for in so many words. Other tools have no per-call override: the user
 adds the tool to `allow_tools` or the file to `allow_paths` (globs).
-Anything that goes wrong reading the input fails open: this guard must never
-wedge a session. A config file that cannot be read is reported on stderr and
-ignored, so detected values stay protected.
+A call this guard fails to check is refused: an internal error denies it, and
+the hook entry sets "onFailure": "block" for a missing script, a crash or a
+timeout. Two things do not refuse: input that is not valid JSON, and a config
+file that cannot be read, which is reported on stderr and ignored, so detected
+values stay protected.
 
 Run `pii-guard.py --check` to print what it loaded, with values masked.
 
@@ -1399,18 +1401,31 @@ def main() -> int:
     try:
         config = load_config(cwd)
         problem = problem_for(tool, tool_input, cwd, config)
-    except Exception as error:  # noqa: BLE001 - a guard bug must not wedge the session
-        print(f"pii-guard: internal error, call allowed: {error!r}", file=sys.stderr)
-        return 0
+    except Exception as error:  # noqa: BLE001 - an unchecked call must not go out
+        return deny(failure_reason(tool, error))
     if problem is None:
         return 0
     labels, hosts = problem
+    return deny(deny_reason(tool, labels, hosts, config))
+
+
+def failure_reason(tool: str, error: Exception) -> str:
+    # The type only: the message can quote the call, protected values included.
+    return (
+        f"Refused by pii-guard: it failed while checking this {tool} call "
+        f"({type(error).__name__}), so the call was not checked. This is a bug in "
+        "the guard, not a finding about the call. Tell the user; they can turn the "
+        "guard off with `claude plugin disable pii-guard@tng-toolbox`."
+    )
+
+
+def deny(reason: str) -> int:
     json.dump(
         {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": deny_reason(tool, labels, hosts, config),
+                "permissionDecisionReason": reason,
             }
         },
         sys.stdout,

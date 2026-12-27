@@ -36,6 +36,19 @@ faster.
 
 ## pii-guard
 
+### 0.2.0 (2026-12-27)
+
+**Changed:** the guard now fails closed. Before, a missing script, a crash, a
+timeout or an internal error let the call through unchecked.
+
+- The hook entry sets `"onFailure": "block"` (Claude Code 2.1.295 or later;
+  older versions ignore it).
+- An internal error refuses the call it was checking and names the error type,
+  never its message, which can quote the call.
+- If `python3` is not on your `PATH`, every checked call is refused.
+  `claude plugin disable pii-guard@tng-toolbox` turns the guard off.
+- Replayed over 329,355 recorded tool calls before the change: no crash.
+
 ### 0.1.0 (2026-10-30)
 
 First release. A `PreToolUse` hook that refuses tool calls that would send

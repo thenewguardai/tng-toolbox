@@ -8,6 +8,7 @@ is synthetic.
 """
 
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -768,6 +769,32 @@ class TestHookProcess(GuardCase):
         for stdin in ("not json", "[]", '{"tool_name": "Bash", "tool_input": "x"}'):
             result = self.run_hook(stdin)
             self.assertEqual((result.returncode, result.stdout), (0, ""), stdin)
+
+    def test_internal_error_refuses_the_call(self):
+        """A bug in the guard must not let the call it was checking through."""
+        payload = {"tool_name": "Bash", "tool_input": {"command": f"echo {EMAIL}"}}
+        for broken in ("load_config", "problem_for"):
+            stdout = io.StringIO()
+            stdin = io.StringIO(json.dumps(payload))
+            with mock.patch.object(guard, broken, side_effect=KeyError(EMAIL)):
+                with mock.patch.multiple(
+                    sys, argv=["pii-guard.py"], stdin=stdin, stdout=stdout
+                ):
+                    self.assertEqual(guard.main(), 0, broken)
+            output = json.loads(stdout.getvalue())["hookSpecificOutput"]
+            self.assertEqual(output["permissionDecision"], "deny", broken)
+            reason = output["permissionDecisionReason"]
+            self.assertIn("KeyError", reason)
+            self.assertNotIn(EMAIL, reason)
+
+    def test_hook_entry_blocks_when_the_script_cannot_run(self):
+        """Claude Code lets a call through when a hook fails unless told to block."""
+        path = os.path.join(os.path.dirname(__file__), "..", "hooks", "hooks.json")
+        with open(path, encoding="utf-8") as handle:
+            groups = json.load(handle)["hooks"]["PreToolUse"]
+        hooks = [hook for group in groups for hook in group["hooks"]]
+        self.assertTrue(hooks)
+        self.assertEqual({hook.get("onFailure") for hook in hooks}, {"block"})
 
     def test_check_masks_values(self):
         result = subprocess.run(
